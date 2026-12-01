@@ -120,6 +120,7 @@ def parse_nessus(blob: bytes) -> dict:
             "cve": row["cve"],
             "see_also": row["see_also"],
             "output": row["outputs"].get(first_host, ""),
+            "outputs": dict(row["outputs"]),
         })
     items.sort(key=lambda x: (-x["severity"], -x["host_count"], x["plugin_name"]))
 

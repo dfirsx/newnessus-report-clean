@@ -13,7 +13,14 @@ CREATE TABLE findings (
             synopsis TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
             solution TEXT NOT NULL DEFAULT '', cvss TEXT NOT NULL DEFAULT '',
             plugin_family TEXT NOT NULL DEFAULT '', risk_factor TEXT NOT NULL DEFAULT '',
-            cve TEXT NOT NULL DEFAULT '', see_also TEXT NOT NULL DEFAULT '', output TEXT NOT NULL DEFAULT '');
+            cve TEXT NOT NULL DEFAULT '', see_also TEXT NOT NULL DEFAULT '', output TEXT NOT NULL DEFAULT '',
+            output_by_host_json TEXT NOT NULL DEFAULT '{}', matched INTEGER NOT NULL DEFAULT 0,
+            finding_name_en TEXT NOT NULL DEFAULT '', finding_name_id TEXT NOT NULL DEFAULT '',
+            rulebook_severity TEXT NOT NULL DEFAULT '', cvss_v4_score REAL NOT NULL DEFAULT 0,
+            cvss_v4_vector TEXT NOT NULL DEFAULT '', description_id TEXT NOT NULL DEFAULT '',
+            impact_id TEXT NOT NULL DEFAULT '', recommendation_id TEXT NOT NULL DEFAULT '',
+            owasp_category TEXT NOT NULL DEFAULT '', references_text TEXT NOT NULL DEFAULT '',
+            software_name TEXT NOT NULL DEFAULT '', rulebook_confidence TEXT NOT NULL DEFAULT 'none');
 CREATE TABLE group_findings (
             group_id INTEGER NOT NULL, finding_id INTEGER NOT NULL,
             PRIMARY KEY(group_id,finding_id));
@@ -51,6 +58,24 @@ CREATE TABLE users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'admin');
 
+CREATE TABLE rulebook_findings (
+            finding_name_en TEXT PRIMARY KEY, finding_name_id TEXT NOT NULL DEFAULT '',
+            severity TEXT NOT NULL DEFAULT '', cvss_v4_score REAL NOT NULL DEFAULT 0,
+            cvss_v4_vector TEXT NOT NULL DEFAULT '', description_id TEXT NOT NULL DEFAULT '',
+            impact_id TEXT NOT NULL DEFAULT '', recommendation_id TEXT NOT NULL DEFAULT '',
+            owasp_category TEXT NOT NULL DEFAULT '', "references" TEXT NOT NULL DEFAULT '');
+CREATE TABLE rulebook_rules (
+            plugin_name TEXT PRIMARY KEY, finding_name_en TEXT NOT NULL, software_name TEXT NOT NULL DEFAULT '');
+CREATE TABLE finding_categories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, pattern TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'infra', match_type TEXT NOT NULL DEFAULT 'contains',
+            priority INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');
+CREATE TABLE finding_overrides (
+            finding_key TEXT PRIMARY KEY, category TEXT NOT NULL DEFAULT 'infra',
+            note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE plugin_categories (
+            plugin_id TEXT PRIMARY KEY, category TEXT NOT NULL DEFAULT 'infra',
+            note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX idx_group_findings_finding ON group_findings(finding_id);
 CREATE INDEX idx_group_recommendations_finding ON group_recommendations(finding_id);
 CREATE INDEX idx_group_narratives_source ON group_narratives(source_id);

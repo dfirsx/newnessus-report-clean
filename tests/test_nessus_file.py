@@ -17,9 +17,31 @@ class NessusParserTests(unittest.TestCase):
           </ReportItem></ReportHost></Report></NessusClientData_v2>'''
         finding = parse_nessus(xml)["findings"][0]
         self.assertEqual(finding["output"], "Proof of finding")
+        self.assertEqual(finding["outputs"], {"192.0.2.10": "Proof of finding"})
         self.assertEqual(finding["cve"], "CVE-2025-0001")
         self.assertEqual(finding["host_count"], 1)
         self.assertEqual(finding["ports"], ["443 / tcp"])
+
+    def test_preserves_plugin_output_for_each_affected_host(self):
+        xml = b'''<?xml version="1.0"?>
+        <NessusClientData_v2><Report name="multi-host">
+          <ReportHost name="192.0.2.10"><HostProperties><tag name="host-ip">192.0.2.10</tag></HostProperties>
+            <ReportItem port="443" protocol="tcp" severity="2" pluginID="456" pluginName="TLS Multi Host">
+              <plugin_output>Evidence host one</plugin_output>
+            </ReportItem>
+          </ReportHost>
+          <ReportHost name="192.0.2.11"><HostProperties><tag name="host-ip">192.0.2.11</tag></HostProperties>
+            <ReportItem port="443" protocol="tcp" severity="2" pluginID="456" pluginName="TLS Multi Host">
+              <plugin_output>Evidence host two</plugin_output>
+            </ReportItem>
+          </ReportHost>
+        </Report></NessusClientData_v2>'''
+        finding = parse_nessus(xml)["findings"][0]
+        self.assertEqual(finding["host_count"], 2)
+        self.assertEqual(finding["outputs"], {
+            "192.0.2.10": "Evidence host one",
+            "192.0.2.11": "Evidence host two",
+        })
 
     def test_rejects_non_nessus_xml(self):
         with self.assertRaises(NessusFileError):

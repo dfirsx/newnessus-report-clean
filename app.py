@@ -26,6 +26,10 @@ from cryptography.fernet import Fernet
 from lib.nessus_file import parse_nessus, NessusFileError
 from lib.nessus_client import NessusClient, NessusError, test_connection
 from lib.token_format import format_compact_tokens
+from lib.integrated_v7.rulebook import seed_rulebook, map_many, match_plugin, stats as rulebook_stats, copy_fields
+from lib.integrated_v7.classify import classify_findings, seed_rules as seed_classification_rules
+from lib.integrated_v7.summary import consolidate_findings, build_summary as build_deterministic_summary
+from lib.integrated_v7.docx_report import render_docx
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
@@ -119,7 +123,14 @@ def init_db():
             solution TEXT NOT NULL DEFAULT '', cvss TEXT NOT NULL DEFAULT '',
             plugin_family TEXT NOT NULL DEFAULT '', risk_factor TEXT NOT NULL DEFAULT '',
             cve TEXT NOT NULL DEFAULT '', see_also TEXT NOT NULL DEFAULT '',
-            output TEXT NOT NULL DEFAULT '');
+            output TEXT NOT NULL DEFAULT '', output_by_host_json TEXT NOT NULL DEFAULT '{}',
+            matched INTEGER NOT NULL DEFAULT 0, finding_name_en TEXT NOT NULL DEFAULT '',
+            finding_name_id TEXT NOT NULL DEFAULT '', rulebook_severity TEXT NOT NULL DEFAULT '',
+            cvss_v4_score REAL NOT NULL DEFAULT 0, cvss_v4_vector TEXT NOT NULL DEFAULT '',
+            description_id TEXT NOT NULL DEFAULT '', impact_id TEXT NOT NULL DEFAULT '',
+            recommendation_id TEXT NOT NULL DEFAULT '', owasp_category TEXT NOT NULL DEFAULT '',
+            references_text TEXT NOT NULL DEFAULT '', software_name TEXT NOT NULL DEFAULT '',
+            rulebook_confidence TEXT NOT NULL DEFAULT 'none');
         CREATE TABLE IF NOT EXISTS selected (
             source_id INTEGER NOT NULL, finding_id INTEGER NOT NULL,
             PRIMARY KEY(source_id,finding_id));
@@ -164,6 +175,25 @@ def init_db():
         CREATE TABLE IF NOT EXISTS reports (
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, html TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS rulebook_findings (
+            finding_name_en TEXT PRIMARY KEY, finding_name_id TEXT NOT NULL DEFAULT '',
+            severity TEXT NOT NULL DEFAULT '', cvss_v4_score REAL NOT NULL DEFAULT 0,
+            cvss_v4_vector TEXT NOT NULL DEFAULT '', description_id TEXT NOT NULL DEFAULT '',
+            impact_id TEXT NOT NULL DEFAULT '', recommendation_id TEXT NOT NULL DEFAULT '',
+            owasp_category TEXT NOT NULL DEFAULT '', "references" TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS rulebook_rules (
+            plugin_name TEXT PRIMARY KEY, finding_name_en TEXT NOT NULL,
+            software_name TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS finding_categories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, pattern TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'infra', match_type TEXT NOT NULL DEFAULT 'contains',
+            priority INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS finding_overrides (
+            finding_key TEXT PRIMARY KEY, category TEXT NOT NULL DEFAULT 'infra',
+            note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+        CREATE TABLE IF NOT EXISTS plugin_categories (
+            plugin_id TEXT PRIMARY KEY, category TEXT NOT NULL DEFAULT 'infra',
+            note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (datetime('now')));
         CREATE INDEX IF NOT EXISTS idx_findings_source ON findings(source_id);
         """)
         token_cols = {r[1] for r in c.execute("PRAGMA table_info(ai_tokens)")}
@@ -205,9 +235,21 @@ def init_db():
             if col not in scols:
                 c.execute(f"ALTER TABLE servers ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
         fcols = {r[1] for r in c.execute("PRAGMA table_info(findings)")}
-        for col in ("plugin_family", "risk_factor", "cve", "see_also", "output"):
+        finding_migrations = {
+            "plugin_family": "TEXT NOT NULL DEFAULT ''", "risk_factor": "TEXT NOT NULL DEFAULT ''",
+            "cve": "TEXT NOT NULL DEFAULT ''", "see_also": "TEXT NOT NULL DEFAULT ''",
+            "output": "TEXT NOT NULL DEFAULT ''", "output_by_host_json": "TEXT NOT NULL DEFAULT '{}'",
+            "matched": "INTEGER NOT NULL DEFAULT 0", "finding_name_en": "TEXT NOT NULL DEFAULT ''",
+            "finding_name_id": "TEXT NOT NULL DEFAULT ''", "rulebook_severity": "TEXT NOT NULL DEFAULT ''",
+            "cvss_v4_score": "REAL NOT NULL DEFAULT 0", "cvss_v4_vector": "TEXT NOT NULL DEFAULT ''",
+            "description_id": "TEXT NOT NULL DEFAULT ''", "impact_id": "TEXT NOT NULL DEFAULT ''",
+            "recommendation_id": "TEXT NOT NULL DEFAULT ''", "owasp_category": "TEXT NOT NULL DEFAULT ''",
+            "references_text": "TEXT NOT NULL DEFAULT ''", "software_name": "TEXT NOT NULL DEFAULT ''",
+            "rulebook_confidence": "TEXT NOT NULL DEFAULT 'none'",
+        }
+        for col, declaration in finding_migrations.items():
             if col not in fcols:
-                c.execute(f"ALTER TABLE findings ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+                c.execute(f"ALTER TABLE findings ADD COLUMN {col} {declaration}")
         c.execute("CREATE INDEX IF NOT EXISTS idx_group_findings_finding ON group_findings(finding_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_group_recommendations_finding ON group_recommendations(finding_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_group_narratives_source ON group_narratives(source_id)")
@@ -234,6 +276,13 @@ def init_db():
 
 
 init_db()
+try:
+    RULEBOOK_SEED_RESULT = seed_rulebook(force=False)
+    seed_classification_rules()
+except Exception as exc:
+    # Aplikasi tetap dapat berjalan tanpa workbook; mapping hanya nonaktif.
+    app.logger.exception("Rulebook v7 gagal dimuat: %s", exc)
+    RULEBOOK_SEED_RESULT = {"seeded": False, "error": str(exc)}
 
 
 def token_text(usage):
@@ -306,7 +355,7 @@ function tgTheme(){var h=document.documentElement;var n=h.getAttribute('data-the
 h.setAttribute('data-theme',n);try{localStorage.setItem('nnr-theme',n);}catch(e){}}
 </script></head><body><header><div class="wrap"><div class="row"><div><h1>📄 New Nessus Report</h1>
 <div class="sub">Upload / API → ringkasan → pengelompokan → laporan</div></div>
-<div class="actions">{% if user %}<a class="btn sm" href="/">Home</a><a class="btn sm" href="/servers">Server Nessus</a><a class="btn sm" href="/ai-usage">Penggunaan AI</a><button class="btn sm" onclick="tgTheme()">◐ Theme</button><form method="post" action="/logout" style="display:inline"><button class="btn sm">Logout</button></form>{% endif %}</div></div></div></header>
+<div class="actions">{% if user %}<a class="btn sm" href="/">Home</a><a class="btn sm" href="/servers">Server Nessus</a><a class="btn sm" href="/rulebook">Rulebook</a><a class="btn sm" href="/ai-usage">Penggunaan AI</a><button class="btn sm" onclick="tgTheme()">◐ Theme</button><form method="post" action="/logout" style="display:inline"><button class="btn sm">Logout</button></form>{% endif %}</div></div></div></header>
 <main>{{ body|safe }}</main></body></html>'''
 
 
@@ -390,21 +439,47 @@ def home():
 
 # ---------------------------------------------------------------- sources
 def save_findings(source_id, items):
+    """Simpan finding mentah dan hasil pemetaan rulebook tanpa mengubah evidence asli."""
+    names = list(dict.fromkeys(str(f.get("plugin_name") or "") for f in items))
+    mapped = map_many(names)
+    # Fuzzy matching hanya dijalankan untuk plugin yang belum cocok secara exact/normalized.
+    for name in names:
+        if (mapped.get(name) or {}).get("confidence") == "none":
+            mapped[name] = match_plugin(name)
     with db() as c:
         c.execute("DELETE FROM findings WHERE source_id=?", (source_id,))
         for f in items:
+            name = str(f.get("plugin_name") or "")[:300]
+            m = mapped.get(name, {}) or {}
+            hosts = f.get("hosts") or []
+            outputs = f.get("outputs") or f.get("output_by_host") or {}
+            if not isinstance(outputs, dict):
+                outputs = {}
+            output = str(f.get("output") or "")[:4000]
+            if not output and outputs:
+                output = str(next(iter(outputs.values()), "") or "")[:4000]
             c.execute("""INSERT INTO findings
                 (source_id,plugin_id,plugin_name,severity,host_count,hosts_json,ports_json,
-                 synopsis,description,solution,cvss,plugin_family,risk_factor,cve,see_also,output)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (source_id, str(f.get("plugin_id") or ""), (f.get("plugin_name") or "")[:300],
-                 max(0, min(4, int(f.get("severity") or 0))), max(0, int(f.get("host_count") or 0)),
-                 json.dumps(f.get("hosts") or []), json.dumps(f.get("ports") or []),
+                 synopsis,description,solution,cvss,plugin_family,risk_factor,cve,see_also,output,
+                 output_by_host_json,matched,finding_name_en,finding_name_id,rulebook_severity,
+                 cvss_v4_score,cvss_v4_vector,description_id,impact_id,recommendation_id,
+                 owasp_category,references_text,software_name,rulebook_confidence)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (source_id, str(f.get("plugin_id") or ""), name,
+                 max(0, min(4, int(f.get("severity") or 0))), max(0, int(f.get("host_count") or len(hosts))),
+                 json.dumps(hosts), json.dumps(f.get("ports") or []),
                  (f.get("synopsis") or "")[:4000], (f.get("description") or "")[:8000],
-                 (f.get("solution") or "")[:6000], str(f.get("cvss") or "")[:30],
+                 (f.get("solution") or "")[:6000], str(f.get("cvss") or "")[:60],
                  (f.get("plugin_family") or "")[:200], (f.get("risk_factor") or "")[:30],
-                 (f.get("cve") or "")[:2000], (f.get("see_also") or "")[:4000],
-                 (f.get("output") or "")[:4000]))
+                 (f.get("cve") or "")[:4000], (f.get("see_also") or "")[:4000], output,
+                 json.dumps(outputs, ensure_ascii=False),
+                 int(bool(m.get("finding_name_en"))), str(m.get("finding_name_en") or ""),
+                 str(m.get("finding_name_id") or ""), str(m.get("severity") or ""),
+                 float(m.get("cvss_v4_score") or 0), str(m.get("cvss_v4_vector") or ""),
+                 str(m.get("description_id") or ""), str(m.get("impact_id") or ""),
+                 str(m.get("recommendation_id") or ""), str(m.get("owasp_category") or ""),
+                 str(m.get("references") or ""), str(m.get("software_name") or ""),
+                 str(m.get("confidence") or "none")))
         c.execute("UPDATE sources SET finding_count=? WHERE id=?", (len(items), source_id))
 
 
@@ -519,18 +594,84 @@ def api_import():
     client = NessusClient(s["base_url"], access_key=dec(s["access_key_enc"]),
                           secret_key=dec(s["secret_key_enc"]), verify_ssl=verify_tls)
     client.login()
-    all_items, names, hosts = [], [], set()
+    aggregated, names, hosts = {}, [], set()
+    enrich_limit = max(0, int(ENV_CFG.get("NESSUS_API_ENRICH_LIMIT", "150") or 150))
+    enriched_count = 0
     for scan_id in ids[:20]:
         try:
             r = client.scan_findings(scan_id)
-        except Exception:
+        except Exception as exc:
+            app.logger.warning("Gagal membaca ringkasan scan %s: %s", scan_id, exc)
             continue
         info = r.get("scan") or {}
         names.append(info.get("name") or f"Scan {scan_id}")
         hosts |= set(x.strip() for x in str(info.get("targets") or "").split(",") if x.strip())
-        all_items.extend(r.get("findings") or [])
+        for base_item in r.get("findings") or []:
+            item = dict(base_item)
+            pid = str(item.get("plugin_id") or "")
+            # Detail plugin diambil per plugin dengan batas eksplisit agar API Nessus tidak dibanjiri.
+            if pid and enriched_count < enrich_limit:
+                try:
+                    detail = client.plugin_output(scan_id, int(pid))
+                    enriched_count += 1
+                    for field in ("plugin_name", "severity", "risk_factor", "synopsis", "description",
+                                  "solution", "cvss", "cve", "see_also"):
+                        if detail.get(field) not in (None, ""):
+                            item[field] = detail[field]
+                    item["hosts"] = detail.get("hosts") or []
+                    item["ports"] = detail.get("ports") or []
+                    outputs_by_host = {}
+                    for output_row in detail.get("outputs") or []:
+                        if not isinstance(output_row, dict):
+                            continue
+                        host_names = []
+                        for key in ("hostname", "host_ip"):
+                            if output_row.get(key): host_names.append(str(output_row[key]))
+                        for host_row in output_row.get("hosts") or []:
+                            if isinstance(host_row, dict):
+                                h = host_row.get("hostname") or host_row.get("host_ip")
+                                if h: host_names.append(str(h))
+                            elif host_row: host_names.append(str(host_row))
+                        nested_ports = output_row.get("ports") or {}
+                        if isinstance(nested_ports, dict):
+                            for port_label, entries in nested_ports.items():
+                                for entry in (entries if isinstance(entries, list) else [entries]):
+                                    if not isinstance(entry, dict):
+                                        continue
+                                    host = entry.get("hostname") or entry.get("host_ip")
+                                    evidence = (entry.get("plugin_output") or entry.get("output") or
+                                                entry.get("data") or "")
+                                    if host and evidence:
+                                        outputs_by_host[str(host)] = str(evidence)[:4000]
+                                    if host: host_names.append(str(host))
+                        text_value = (output_row.get("plugin_output") or output_row.get("output") or
+                                      output_row.get("data") or output_row.get("description") or
+                                      json.dumps(output_row, ensure_ascii=False))
+                        for h in host_names:
+                            outputs_by_host.setdefault(h, str(text_value)[:4000])
+                    item["outputs"] = outputs_by_host
+                    if outputs_by_host:
+                        item["output"] = next(iter(outputs_by_host.values()))
+                    item["host_count"] = max(int(item.get("host_count") or 0), len(item["hosts"]))
+                except Exception as exc:
+                    app.logger.warning("Enrichment plugin %s pada scan %s gagal: %s", pid, scan_id, exc)
+            key = (pid, str(item.get("plugin_name") or ""))
+            if key not in aggregated:
+                aggregated[key] = item
+            else:
+                current = aggregated[key]
+                for field in ("hosts", "ports"):
+                    current[field] = list(dict.fromkeys((current.get(field) or []) + (item.get(field) or [])))
+                current["host_count"] = max(int(current.get("host_count") or 0),
+                                            len(current.get("hosts") or []), int(item.get("host_count") or 0))
+                for field in ("outputs",):
+                    current[field] = {**(current.get(field) or {}), **(item.get(field) or {})}
+                for field in ("synopsis", "description", "solution", "cvss", "cve", "see_also", "risk_factor"):
+                    if not current.get(field) and item.get(field): current[field] = item[field]
+    all_items = list(aggregated.values())
     parsed = {"name": " + ".join(names)[:200], "targets": ", ".join(sorted(hosts))[:500],
-              "host_count": len(hosts), "scanned_at": now()}
+              "host_count": len(hosts), "scanned_at": now(),
+              "api_enriched_plugins": enriched_count, "api_enrichment_limit": enrich_limit}
     source_id = make_source("api", parsed["name"], parsed, all_items)
     return redirect(url_for("summary", sid=source_id))
 
@@ -591,9 +732,20 @@ def summary(sid):
         <div><span class="muted small">Waktu scan</span><div>{escape(src["scanned_at"] or "-")}</div></div>
         <div><span class="muted small">Diimpor</span><div>{escape(src["created_at"] or "-")}</div></div>
       </div></div>'''
+    matched_count = sum(1 for r in rows if r["matched"])
+    rulebook_panel = f'''<div class="card" style="background:var(--card2);margin:12px 0">
+      <div class="row"><h3>Rulebook VA v4</h3><span class="muted small">Pemetaan deterministik · tanpa AI</span></div>
+      <div class="grid"><div><b>{matched_count}</b><div class="muted small">Finding terpetakan</div></div>
+      <div><b>{len(rows)-matched_count}</b><div class="muted small">Belum terpetakan</div></div>
+      <div><b>{round(matched_count/len(rows)*100) if rows else 0}%</b><div class="muted small">Cakupan rulebook</div></div></div>
+      <p class="muted small">Rulebook memberi deskripsi, dampak, rekomendasi, severity, CVSS v4, OWASP dan referensi yang sudah dikurasi. Pemetaan tidak memanggil AI.</p>
+      <a class="btn sm" href="/rulebook">Lihat rulebook dan status pemetaan →</a>
+    </div>'''
     return render(f'''<div class="card"><div class="row"><h2>Ringkasan temuan</h2>
       <span class="muted small">#{sid} · {len(rows)} finding</span></div>
       {scope}
+      {rulebook_panel}
+      <div class="actions"><a class="btn" href="/summary/{sid}/consolidation">Pratinjau konsolidasi v7</a><a class="btn" href="/download-docx/{sid}">Unduh DOCX</a></div>
       <p class="muted small">Temuan inventarisasi/informatif tidak dicentang secara default. Centang yang akan dibawa ke pengelompokan.</p>
       {msg}<form method="post">
       <div class="actions" style="margin:14px 0">
@@ -1299,6 +1451,171 @@ def ai_usage_export():
                     headers={"Content-Disposition": "attachment; filename=ai-usage.csv"})
 
 
+# ---------------------------------------------------------------- Rulebook & deterministic consolidation
+@app.route("/rulebook")
+def rulebook_dashboard():
+    info = rulebook_stats()
+    with db() as c:
+        mapped = c.execute("SELECT COUNT(*) FROM findings WHERE matched=1").fetchone()[0]
+        total = c.execute("SELECT COUNT(*) FROM findings").fetchone()[0]
+        unmatched = c.execute("SELECT plugin_id,plugin_name,COUNT(*) AS uses FROM findings WHERE matched=0 GROUP BY plugin_id,plugin_name ORDER BY uses DESC,plugin_name LIMIT 100").fetchall()
+        top = c.execute("SELECT finding_name_id,COUNT(*) AS n FROM findings WHERE matched=1 GROUP BY finding_name_en,finding_name_id ORDER BY n DESC LIMIT 20").fetchall()
+    unmatched_html = "".join(f'<tr><td>{escape(r["plugin_id"])}</td><td>{escape(r["plugin_name"])}</td><td>{r["uses"]}</td></tr>' for r in unmatched)
+    top_html = "".join(f'<tr><td>{escape(r["finding_name_id"])}</td><td>{r["n"]}</td></tr>' for r in top)
+    return render(f'''<div class="card"><h2>Rulebook VA v4</h2>
+      <p class="muted">Mesin pemetaan deterministik dari Nessus Report v7. Tidak menggunakan token AI.</p>
+      <div class="grid"><div><b>{info.get("findings",0)}</b><div class="muted small">Template finding</div></div>
+      <div><b>{info.get("rules",0)}</b><div class="muted small">Aturan plugin</div></div>
+      <div><b>{mapped}</b><div class="muted small">Finding terpetakan</div></div>
+      <div><b>{total-mapped}</b><div class="muted small">Belum terpetakan</div></div></div>
+      <form method="post" action="/rulebook/reload" style="margin-top:12px"><button class="btn">Muat ulang workbook rulebook</button></form></div>
+      <div class="card"><h3>Finding yang paling sering terpetakan</h3><table><thead><tr><th>Nama finding</th><th>Jumlah</th></tr></thead><tbody>{top_html or '<tr><td colspan="2">Belum ada data.</td></tr>'}</tbody></table></div>
+      <div class="card"><h3>Plugin yang belum terpetakan (maks. 100)</h3><table><thead><tr><th>Plugin ID</th><th>Nama plugin</th><th>Jumlah</th></tr></thead><tbody>{unmatched_html or '<tr><td colspan="3">Semua plugin sudah terpetakan.</td></tr>'}</tbody></table></div>
+      <p><a href="/">← Home</a></p>''')
+
+@app.route("/rulebook/reload", methods=["POST"])
+def rulebook_reload():
+    try:
+        result = seed_rulebook(force=True)
+        # Re-map stored findings after the rulebook changes.
+        with db() as c:
+            rows = c.execute("SELECT id,plugin_name FROM findings ORDER BY id").fetchall()
+        names = list(dict.fromkeys(r["plugin_name"] for r in rows))
+        mapping = map_many(names)
+        for name in names:
+            if (mapping.get(name) or {}).get("confidence") == "none":
+                mapping[name] = match_plugin(name)
+        with db() as c:
+            for r in rows:
+                m = mapping.get(r["plugin_name"], {})
+                c.execute("""UPDATE findings SET matched=?,finding_name_en=?,finding_name_id=?,
+                    rulebook_severity=?,cvss_v4_score=?,cvss_v4_vector=?,description_id=?,impact_id=?,
+                    recommendation_id=?,owasp_category=?,references_text=?,software_name=?,rulebook_confidence=?
+                    WHERE id=?""", (int(bool(m.get("finding_name_en"))),m.get("finding_name_en", ""),
+                    m.get("finding_name_id", ""),m.get("severity", ""),float(m.get("cvss_v4_score") or 0),
+                    m.get("cvss_v4_vector", ""),m.get("description_id", ""),m.get("impact_id", ""),
+                    m.get("recommendation_id", ""),m.get("owasp_category", ""),m.get("references", ""),
+                    m.get("software_name", ""),m.get("confidence", "none"),r["id"]))
+        return redirect(url_for("rulebook_dashboard"))
+    except Exception as exc:
+        app.logger.exception("Rulebook reload gagal")
+        return render(f'<div class="msg err">Gagal memuat rulebook: {escape(str(exc)[:250])}</div><p><a href="/rulebook">Kembali</a></p>')
+
+@app.route("/summary/<int:sid>/consolidation")
+def consolidation_preview(sid):
+    with db() as c:
+        src = c.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
+        if not src: abort(404)
+        rows = c.execute("""SELECT f.* FROM findings f JOIN selected s ON s.finding_id=f.id
+            WHERE s.source_id=? AND f.source_id=? ORDER BY f.severity DESC,f.plugin_name""",(sid,sid)).fetchall()
+    items=[]
+    for row in rows:
+        f=dict(row)
+        for key, dest in (("hosts_json","hosts"),("ports_json","ports"),("output_by_host_json","outputs")):
+            try: f[dest]=json.loads(f.get(key) or ("{}" if dest=="outputs" else "[]"))
+            except Exception: f[dest]={} if dest=="outputs" else []
+        f["cvss_v4_score"] = f.get("cvss_v4_score") or f.get("cvss") or ""
+        items.append(f)
+    consolidated, meta = consolidate_findings(items)
+    stats=meta.get("stats",{})
+    rows_html="".join(f'<tr><td>{escape(x.get("plugin_id",""))}</td><td>{escape(x.get("plugin_name",""))}</td><td>{escape({0:"Informasi",1:"Rendah",2:"Sedang",3:"Tinggi",4:"Kritis"}.get(int(x.get("severity") or 0),"Informasi"))}</td><td>{int(x.get("host_count") or 0)}</td><td>{escape(", ".join(x.get("ports") or []))}</td><td>{len(x.get("_members", [])) if x.get("_consolidated") else 1}</td><td>{escape(x.get("_consolidation_warning", "Digabung" if x.get("_consolidated") else "Dipertahankan"))}</td></tr>' for x in consolidated)
+    return render(f'''<div class="card"><h2>Pratinjau konsolidasi deterministik</h2>
+      <p class="muted">Algoritma v7. Tidak memakai AI dan tidak mengubah finding asli di database.</p>
+      <div class="grid"><div><b>{stats.get("raw",0)}</b><div class="muted small">Finding terpilih awal</div></div>
+      <div><b>{stats.get("after",0)}</b><div class="muted small">Finding setelah konsolidasi</div></div>
+      <div><b>{stats.get("plugins_merged",0)}</b><div class="muted small">Plugin dalam grup versi</div></div>
+      <div><b>{stats.get("warnings",0)}</b><div class="muted small">Peringatan versi tidak terbaca</div></div></div>
+      <table><thead><tr><th>Plugin ID</th><th>Nama finding hasil</th><th>Severity</th><th>Host</th><th>Port</th><th>Plugin asal</th><th>Status</th></tr></thead><tbody>{rows_html or '<tr><td colspan="7">Tidak ada finding terpilih.</td></tr>'}</tbody></table>
+      <p class="muted small">Konsolidasi hanya menggabungkan plugin versi jika versi terpasang dapat dibuktikan dari output. Temuan tanpa bukti versi dipertahankan secara individual.</p>
+      <a class="btn" href="/summary/{sid}">← Kembali ke ringkasan</a> <a class="btn primary" href="/download-docx/{sid}">Unduh DOCX</a></div>''')
+
+@app.route("/download-docx/<int:sid>")
+def download_docx(sid):
+    with db() as c:
+        src=c.execute("SELECT * FROM sources WHERE id=?",(sid,)).fetchone()
+        if not src: abort(404)
+        rows=c.execute("""SELECT f.* FROM findings f JOIN selected s ON s.finding_id=f.id
+            WHERE s.source_id=? AND f.source_id=? ORDER BY f.severity DESC,f.plugin_name""",(sid,sid)).fetchall()
+        approved=c.execute("SELECT * FROM correlation_cases WHERE source_id=? AND status='approved' ORDER BY id",(sid,)).fetchall()
+        approved_members={case["id"]:[r[0] for r in c.execute("SELECT finding_id FROM correlation_case_findings WHERE case_id=?",(case["id"],)).fetchall()] for case in approved}
+    correlation_by_finding={}
+    for case in approved:
+        for fid in approved_members.get(case["id"], []):
+            correlation_by_finding.setdefault(fid, []).append(case)
+    findings=[]
+    for row in rows:
+        f=dict(row)
+        for key,dest in (("hosts_json","hosts"),("ports_json","ports"),("output_by_host_json","outputs")):
+            try: f[dest]=json.loads(f.get(key) or ("{}" if dest=="outputs" else "[]"))
+            except Exception: f[dest]={} if dest=="outputs" else []
+        m=match_plugin(f.get("plugin_name","")) if not f.get("matched") else {
+            "finding_name_en":f.get("finding_name_en"),"finding_name_id":f.get("finding_name_id"),
+            "severity":f.get("rulebook_severity"),"cvss_v4_score":f.get("cvss_v4_score"),
+            "cvss_v4_vector":f.get("cvss_v4_vector"),"description_id":f.get("description_id"),
+            "impact_id":f.get("impact_id"),"recommendation_id":f.get("recommendation_id"),
+            "owasp_category":f.get("owasp_category"),"references":f.get("references_text"),
+            "software_name":f.get("software_name"),"confidence":f.get("rulebook_confidence")}
+        f.update({k:v for k,v in m.items() if k != "severity" and v not in (None,"")})
+        f["rulebook_severity"] = m.get("severity") or f.get("rulebook_severity", "")
+        findings.append(f)
+    categorized=classify_findings(findings)
+    meta={"name":src["name"],"targets":src["targets"],"host_count":src["host_count"],"scanned_at":src["scanned_at"],"policy":""}
+    split_summaries={}
+    details_by={}
+    for key in ("infra","web"):
+        con, cmeta=consolidate_findings(categorized[key])
+        summary=build_deterministic_summary(meta,con,source="upload")
+        # Terjemahkan label severity pada narasi ringkasan tanpa mengubah kunci numerik/data sumber.
+        for source_label, target_label in (("Critical","Kritis"),("High","Tinggi"),("Medium","Sedang"),("Low","Rendah"),("Info","Informasi")):
+            summary["executive_summary"] = summary["executive_summary"].replace(source_label, target_label)
+        summary["consolidation_stats"]=cmeta.get("stats",{})
+        split_summaries[key]=summary
+        details=[]
+        for f in con:
+            if f.get("_consolidated"):
+                fields={
+                    "description_id":{"label":"Deskripsi konsolidasi","value":f.get("description","")},
+                    "affected_assets":{"label":"Aset terdampak","value":__import__("lib.integrated_v7.rulebook",fromlist=["format_assets"]).format_assets(f.get("hosts",[]),f.get("ports",[]))},
+                    "recommendation_id":{"label":"Rekomendasi","value":f.get("solution","")},
+                    "impact_id":{"label":"CVEs pendukung","value":"\n".join(c.get("cve","") for c in f.get("_cves",[]) if c.get("cve")) or "Tidak tercatat"},
+                    "source_plugins":{"label":"Plugin pendukung","value":"\n".join("%s — %s" % (m.get("plugin_id", ""),m.get("plugin_name", "")) for m in f.get("_members",[]))},
+                    "source_evidence":{"label":"Bukti teknis asli Nessus","value":"\n\n".join("Host %s: %s" % (h, out) for m in f.get("_members",[]) for h,out in (m.get("outputs") or {}).items() if out) or "Evidence output tidak tersedia pada sumber scan."},
+                }
+            else:
+                fields_f=dict(f)
+                fields_f["severity"] = f.get("rulebook_severity") or f.get("severity", "")
+                fields=copy_fields(fields_f,software=f.get("software_name", ""),ports=f.get("ports",[]),hosts=f.get("hosts",[]))
+                # Tambahkan bukti teknis asli yang tidak diterjemahkan.
+                evidence_map=f.get("outputs") or {}
+                evidence_text="\n\n".join("Host %s: %s" % (h,out) for h,out in evidence_map.items() if out)
+                if not evidence_text:
+                    evidence_text=f.get("output","")
+                if evidence_text:
+                    fields["evidence"]={"label":"Bukti teknis asli Nessus","value":evidence_text}
+            member_ids = {m.get("id") for m in f.get("_members", []) if m.get("id") is not None}
+            member_ids.add(f.get("id"))
+            related_cases = {case["id"]:case for fid in member_ids for case in correlation_by_finding.get(fid, [])}
+            for case in related_cases.values():
+                fields["approved_root_cause_%s" % case["id"]] = {"label":"Korelasi disetujui — %s" % case["title"],
+                    "value":"Akar masalah: %s\nDeskripsi: %s\nDampak: %s\nRekomendasi: %s\nDasar korelasi: %s\nKeyakinan AI: %.0f%%" %
+                    (case["root_cause"],case["description"],case["impact"],case["recommendation"],case["rationale"],float(case["confidence"] or 0)*100)}
+            details.append({"plugin":f,"fields":fields})
+        details_by[key]=details
+    # Tambahkan korelasi yang disetujui sebagai bagian narasi/detail, bukan pengganti bukti plugin.
+    correlation_notes=[]
+    for case in approved:
+        member_names=[f.get("plugin_name","") for f in findings if f.get("id") in approved_members.get(case["id"],[])]
+        correlation_notes.append("%s — Akar masalah: %s. %s"%(case["title"],case["root_cause"],", ".join(member_names)))
+    split={"report_name":src["name"],"generated_at":now(),"client":src["name"],"version":"Integrated Edition 3.0",
+           "counts":{"findings":len(findings)},"infra":split_summaries["infra"],"web":split_summaries["web"],
+           "scope_hosts":sorted({h for f in findings for h in f.get("hosts",[])}),
+           "target_hosts":[x.strip() for x in str(src["targets"] or "").split(",") if x.strip()]}
+    if correlation_notes:
+        split["infra"]["executive_summary"] += "\n\nKorelasi yang disetujui assessor: " + "; ".join(correlation_notes)
+    payload=render_docx(split,details_by["infra"],details_by["web"])
+    return send_file(io.BytesIO(payload),mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                     as_attachment=True,download_name=f"laporan-nessus-{sid}.docx")
+
 # ---------------------------------------------------------------- report
 SEVERITY_ID = {"critical": "Kritis", "high": "Tinggi", "medium": "Sedang",
                "low": "Rendah", "info": "Informasi", "informational": "Informasi"}
@@ -1364,7 +1681,7 @@ def report(sid):
             for sf in sub_items:
                 parts.append(f'<li>Plugin {escape(sf["plugin_id"])} — {escape(sf["plugin_name"])}</li>')
             parts.append('</ul>')
-        parts.append('<h3>Bukti Teknis dan Aset Terdampak</h3><table><thead><tr><th>ID Plugin</th><th>Nama Plugin (asli Nessus)</th><th>Tingkat Keparahan</th><th>CVSS</th><th>Host Terdampak</th><th>Port</th></tr></thead><tbody>')
+        parts.append('<h3>Bukti Teknis dan Aset Terdampak</h3><table><thead><tr><th>ID Plugin</th><th>Nama Plugin (asli Nessus)</th><th>Tingkat Keparahan</th><th>CVSS</th><th>Host Terdampak</th><th>Port</th><th>Temuan Rulebook</th></tr></thead><tbody>')
         for f in items:
             try:
                 host_values = json.loads(f["hosts_json"] or "[]")
@@ -1377,9 +1694,24 @@ def report(sid):
             parts.append(f'<tr><td>{escape(f["plugin_id"])}</td><td>{escape(f["plugin_name"])}</td>'
                          f'<td>{escape(severity_label({0: "Info", 1: "Low", 2: "Medium", 3: "High", 4: "Critical"}.get(int(f["severity"] or 0), str(f["severity"]))))}</td><td>{escape(f["cvss"] or "-")}</td>'
                          f'<td>{escape(", ".join(map(str, host_values)) or str(f["host_count"]))}</td>'
-                         f'<td>{escape(", ".join(map(str, port_values)) or "-")}</td></tr>')
-            if f["output"]:
-                parts.append(f'<tr><td colspan="6"><b>Bukti teknis asli Nessus (tidak diterjemahkan):</b><pre>{escape(f["output"])}</pre></td></tr>')
+                         f'<td>{escape(", ".join(map(str, port_values)) or "-")}</td>'
+                         f'<td>{escape(f["finding_name_id"] or "Belum dipetakan")}</td></tr>')
+            try:
+                evidence_map = json.loads(f["output_by_host_json"] or "{}")
+            except (TypeError, ValueError):
+                evidence_map = {}
+            if evidence_map:
+                for evidence_host, evidence_text in evidence_map.items():
+                    parts.append(f'<tr><td colspan="7"><b>Bukti teknis asli Nessus — {escape(evidence_host)} (tidak diterjemahkan):</b><pre>{escape(evidence_text)}</pre></td></tr>')
+            elif f["output"]:
+                parts.append(f'<tr><td colspan="7"><b>Bukti teknis asli Nessus (tidak diterjemahkan):</b><pre>{escape(f["output"])}</pre></td></tr>')
+            if f["matched"]:
+                rb_fields = [("Deskripsi rulebook", f["description_id"]), ("Dampak rulebook", f["impact_id"]),
+                             ("Rekomendasi rulebook", f["recommendation_id"]), ("OWASP", f["owasp_category"]),
+                             ("Referensi", f["references_text"])]
+                rb_html = "".join(f'<p><b>{label}:</b> {escape(value).replace(chr(10), "<br>")}</p>' for label, value in rb_fields if value)
+                if rb_html:
+                    parts.append(f'<tr><td colspan="7"><details><summary>Detail rulebook: {escape(f["finding_name_id"] or f["finding_name_en"])}</summary>{rb_html}</details></td></tr>')
         parts.append('</tbody></table>')
     rest = [f for f in selected if f["id"] not in assigned]
     if rest:
@@ -1414,6 +1746,7 @@ def report_view(rid):
         abort(404)
     return render(f'<div class="card"><div class="actions">'
                   f'<a class="btn" href="/download/{rid}">⬇ Unduh Laporan HTML</a>'
+                  f'<a class="btn" href="/download-docx/{r["source_id"]}">⬇ Unduh Laporan DOCX</a>'
                   f'<a class="btn" href="/">← Home</a></div>'
                   f'<h2 style="margin-top:12px">{escape(r["name"])}</h2>'
                   f'<div style="background:var(--card2);padding:16px;border-radius:8px">{r["html"]}</div></div>')

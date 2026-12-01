@@ -79,3 +79,23 @@ Pemeriksaan sintaks Python (`py_compile`), parser Nessus, dan eksekusi schema SQ
 ## Format angka token pada dashboard
 
 Kartu ringkasan dashboard Penggunaan AI menampilkan angka token ringkas: nilai di bawah 1.000 tetap angka penuh, ribuan memakai akhiran `K`, dan jutaan memakai `M` (maksimal dua angka desimal). Angka lengkap tetap dipertahankan pada tabel riwayat dan tabel audit. Arahkan kursor ke angka pada kartu ringkasan untuk melihat jumlah token lengkap.
+
+## Integrasi Nessus Report v7 — Integrated Edition 3.0
+
+- Mengintegrasikan Rulebook Engine v7 dan workbook `list_findings_vapt_v4.xlsx` (51 template finding, 780 aturan plugin).
+- Matching rulebook berjalan deterministik (exact, normalized, fuzzy fallback) dan menyimpan narasi Bahasa Indonesia, severity, CVSS v4, OWASP, referensi, software, serta confidence pada record finding.
+- Menambahkan halaman `/rulebook` untuk cakupan mapping dan plugin yang belum terpetakan; `/rulebook/reload` memuat ulang workbook dan memetakan ulang data yang tersimpan.
+- Mengintegrasikan konsolidasi software/versi v7 sebagai pratinjau non-destruktif di `/summary/<source_id>/consolidation`. Temuan yang tidak memiliki bukti versi terpasang tetap dipertahankan.
+- Mengintegrasikan DOCX Generator v7 di `/download-docx/<source_id>`, memakai finding terpilih, pemetaan rulebook, konsolidasi, dan korelasi AI yang disetujui assessor.
+- Memperluas parser XML untuk menyimpan plugin output per host; HTML dan DOCX menampilkan evidence asli tanpa menerjemahkannya.
+- Menambahkan enrichment Nessus API untuk detail plugin, CVE/CVSS, solution, host, port, dan output, dengan batas request `NESSUS_API_ENRICH_LIMIT` (default 150).
+- Menjaga raw findings sebagai data sumber yang tidak diubah oleh consolidation. Konsolidasi adalah representasi laporan/preview.
+- Menambahkan dependensi `openpyxl` dan `python-docx`.
+
+### Catatan integrasi
+
+- Flask tetap menjadi backend utama. FastAPI v7 tidak disalin sebagai server kedua; modul rulebook, klasifikasi, summary/consolidation, dan DOCX dipindahkan sebagai library dan diarahkan ke database SQLite aplikasi utama.
+- Kategori workflow New Nessus Report (8 kategori) tetap dipertahankan. Klasifikasi rulebook v7 adalah lapisan tambahan per-plugin, bukan pengganti kategori assessor.
+- Rulebook matching tidak menggunakan AI. AI tetap opsional untuk rekomendasi kategori, root-cause correlation, dan penyempurnaan narasi.
+- DOCX memuat narasi rulebook dan correlation yang disetujui; HTML report tetap tersedia dengan kolom mapping dan detail rulebook.
+- Pengujian end-to-end Flask dan Nessus API masih memerlukan dependensi Flask terpasang serta server Nessus/gateway AI yang dapat diakses.

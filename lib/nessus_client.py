@@ -187,6 +187,8 @@ class NessusClient:
                 "plugin_family": v.get("plugin_family") or "",
                 "severity": int(v.get("severity") or 0),
                 "host_count": int(v.get("count") or 0),
+                "cvss": str(v.get("cvss3_base_score") or v.get("cvss_base_score") or ""),
+                "cve": str(v.get("cve") or ""),
             })
         items.sort(key=lambda x: (-x["severity"], -x["host_count"], x["plugin_name"]))
         host_rows = [{
@@ -236,6 +238,9 @@ class NessusClient:
             "synopsis": pd.get("synopsis") or attr_map.get("synopsis") or "",
             "description": pd.get("description") or attr_map.get("description") or "",
             "solution": pd.get("solution") or attr_map.get("solution") or "",
+            "cvss": attr_map.get("cvss3_base_score") or attr_map.get("cvss_base_score") or "",
+            "cve": attr_map.get("cve") or "",
+            "see_also": attr_map.get("see_also") or "",
             "hosts": sorted(set(hosts)),
             "ports": sorted(ports),
             "outputs": raw.get("outputs") or [],
