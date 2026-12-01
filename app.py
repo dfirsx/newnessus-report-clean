@@ -436,7 +436,7 @@ def upload():
 
 
 @app.route("/servers", methods=["GET", "POST"])
-def servers():
+def servers(msg=""):
     if request.method == "POST" and request.form.get("name"):
         name = request.form.get("name", "").strip()
         url = request.form.get("base_url", "").strip()
