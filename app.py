@@ -1522,11 +1522,11 @@ def consolidation_preview(sid):
     return render(f'''<div class="card"><h2>Pratinjau konsolidasi deterministik</h2>
       <p class="muted">Algoritma v7. Tidak memakai AI dan tidak mengubah finding asli di database.</p>
       <div class="grid"><div><b>{stats.get("raw",0)}</b><div class="muted small">Finding terpilih awal</div></div>
-      <div><b>{stats.get("after",0)}</b><div class="muted small">Finding setelah konsolidasi</div></div>
-      <div><b>{stats.get("plugins_merged",0)}</b><div class="muted small">Plugin dalam grup versi</div></div>
-      <div><b>{stats.get("warnings",0)}</b><div class="muted small">Peringatan versi tidak terbaca</div></div></div>
+      <div><b>{stats.get("after",0)}</b><div class="muted small">Finding yang tetap ditampilkan</div></div>
+      <div><b>{stats.get("plugins_merged",0)}</b><div class="muted small">Plugin software yang diganti synthetic finding</div></div>
+      <div><b>{stats.get("plugins_preserved_individually",0)}</b><div class="muted small">Plugin software dipertahankan individual</div></div></div>
       <table><thead><tr><th>Plugin ID</th><th>Nama finding hasil</th><th>Severity</th><th>Host</th><th>Port</th><th>Plugin asal</th><th>Status</th></tr></thead><tbody>{rows_html or '<tr><td colspan="7">Tidak ada finding terpilih.</td></tr>'}</tbody></table>
-      <p class="muted small">Konsolidasi hanya menggabungkan plugin versi jika versi terpasang dapat dibuktikan dari output. Temuan tanpa bukti versi dipertahankan secara individual.</p>
+      <p class="muted small">Semua produk software yang dikenali Rulebook dipertahankan per Plugin ID. Pengelompokan hanya menjadi metadata dan catatan rekomendasi bersama; tidak ada plugin yang diganti synthetic finding. Temuan tanpa bukti versi tetap dipertahankan dengan catatan verifikasi.</p>
       <a class="btn" href="/summary/{sid}">← Kembali ke ringkasan</a> <a class="btn primary" href="/download-docx/{sid}">Unduh DOCX</a></div>''')
 
 @app.route("/download-docx/<int:sid>")
@@ -1583,8 +1583,26 @@ def download_docx(sid):
                 }
             else:
                 fields_f=dict(f)
-                fields_f["severity"] = f.get("rulebook_severity") or f.get("severity", "")
+                # Severity yang tampil sebagai severity finding harus tetap berasal
+                # dari Nessus. Severity Rulebook adalah referensi terpisah dan tidak
+                # boleh menimpa tingkat keparahan sumber.
+                nessus_level = {0: "Info", 1: "Low", 2: "Medium", 3: "High", 4: "Critical"}.get(
+                    int(f.get("severity") or 0), "Info")
+                fields_f["severity"] = nessus_level
                 fields=copy_fields(fields_f,software=f.get("software_name", ""),ports=f.get("ports",[]),hosts=f.get("hosts",[]))
+                rulebook_level = str(f.get("rulebook_severity") or "").strip()
+                if rulebook_level and rulebook_level.lower() != nessus_level.lower():
+                    fields["rulebook_severity"] = {
+                        "label": "Severity referensi Rulebook (bukan severity asli Nessus)",
+                        "value": rulebook_level,
+                    }
+                # Semua software findings dikelompokkan hanya untuk rekomendasi bersama;
+                # setiap Plugin ID tetap menjadi finding tersendiri dalam laporan.
+                if f.get("_consolidation_group_note"):
+                    fields["consolidation_group"] = {
+                        "label": "Catatan kelompok konsolidasi non-destruktif",
+                        "value": f.get("_consolidation_group_note", ""),
+                    }
                 # Tambahkan bukti teknis asli yang tidak diterjemahkan.
                 evidence_map=f.get("outputs") or {}
                 evidence_text="\n\n".join("Host %s: %s" % (h,out) for h,out in evidence_map.items() if out)

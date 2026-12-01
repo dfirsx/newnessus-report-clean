@@ -138,7 +138,7 @@ def _affected_hosts(findings: list[dict], severity_hosts: dict) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Konsolidasi temuan "versi usang" (Apache / PHP / OpenSSL)
+# Konsolidasi non-destruktif temuan versi software (seluruh produk Rulebook)
 # ---------------------------------------------------------------------------
 _PRODUCTS = (
     ("Apache Tomcat", re.compile(r"apache.?tomcat", re.I)),
@@ -152,11 +152,49 @@ _RE_NAME_FIXED = re.compile(r"<\s*([0-9][0-9A-Za-z.\-_]*)")
 _RE_VERSION = re.compile(r"(\d+)")
 
 
+def _outputs_text(finding: dict) -> str:
+    """Gabungkan output tunggal dan output per-host untuk analisis versi."""
+    chunks = [str(finding.get("output") or "")]
+    outputs = finding.get("outputs") or finding.get("output_by_host") or {}
+    if isinstance(outputs, str):
+        try:
+            outputs = json.loads(outputs)
+        except (TypeError, ValueError):
+            outputs = {}
+    if isinstance(outputs, dict):
+        chunks.extend(str(value or "") for value in outputs.values())
+    return "\n".join(x for x in chunks if x)
+
+
 def _product_of(finding: dict) -> str | None:
-    hay = "%s %s" % (finding.get("plugin_name") or "", finding.get("output") or "")
+    """Identifikasi produk dari mapping Rulebook, lalu fallback nama/plugin output.
+
+    `software_name` berasal dari kolom rulebook_plugin_rules. Dengan demikian,
+    perlindungan tidak terbatas pada Apache/PHP/OpenSSL/Tomcat, tetapi berlaku
+    juga untuk produk lain yang sudah dikenali Rulebook (mis. VMware, Jenkins,
+    Windows, Grafana, OpenSSH, database, web server, dan middleware).
+    """
+    mapped = str(finding.get("software_name") or "").strip()
+    if mapped:
+        return mapped
+    hay = "%s %s" % (finding.get("plugin_name") or "", _outputs_text(finding))
     for label, pattern in _PRODUCTS:
         if pattern.search(hay):
             return label
+    # Fallback untuk plugin software yang belum memiliki mapping Rulebook:
+    # ambil nama produk sebelum ekspresi versi rentan, tetapi hanya dipakai
+    # bila caller juga menemukan installed/fixed version.
+    name = str(finding.get("plugin_name") or "").strip()
+    if "<" in name:
+        prefix = re.split(r"<\s*\d", name, maxsplit=1)[0]
+        prefix = re.sub(
+            r"\b(?:multiple vulnerabilities|multiple security vulnerabilities|"
+            r"security update|version detection|vulnerabilities)\b",
+            "", prefix, flags=re.I,
+        )
+        prefix = re.sub(r"\s+", " ", prefix).strip(" -:()")
+        if prefix:
+            return prefix
     return None
 
 
@@ -194,7 +232,7 @@ def consolidate_findings(findings: list[dict]):
     for f in findings:
         product = _product_of(f)
         name = str(f.get("plugin_name") or "")
-        output = str(f.get("output") or "")
+        output = _outputs_text(f)
         has_installed = bool(_RE_INSTALLED.search(output))
         has_fixed = bool(_RE_FIXED.search(output) or _RE_NAME_FIXED.search(name))
         is_version = bool(product and (has_installed or has_fixed or "<" in name))
@@ -225,59 +263,51 @@ def consolidate_findings(findings: list[dict]):
     merged: list[dict] = []
     cve_appendix: list[dict] = []
     for (product, installed), items in groups.items():
-        first = items[0][0]
-        max_sev = max(int(f.get("severity") or 0) for f, _ in items)
-        sev_counts = Counter(SEV_LABELS[int(f.get("severity") or 0)] for f, _ in items
-                             if 0 <= int(f.get("severity") or 0) < len(SEV_LABELS))
+        # Semua produk software diperlakukan non-destruktif: setiap Plugin ID
+        # tetap menjadi finding tersendiri. Konsolidasi hanya membuat metadata
+        # kelompok dan rekomendasi bersama; severity, host, port, CVE, serta
+        # evidence asli tidak diganti dengan synthetic finding.
+        group_id = "%s-%s" % (
+            re.sub(r"[^A-Za-z0-9]+", "-", product).strip("-").upper(),
+            re.sub(r"[^A-Za-z0-9]+", "-", installed).strip("-").upper(),
+        )
         fixed_versions = [fx for _, fx in items if fx]
         fixed = max(fixed_versions, key=_version_key) if fixed_versions else ""
-        hosts = sorted({h for f, _ in items for h in _finding_hosts(f)})
-        ports = sorted({p for f, _ in items for p in _ports_of(f)})
-        cves = [c for f, _ in items for c in _cves_of(f)]
-        cvss_values = []
-        for f, _ in items:
-            raw = f.get("cvss_v4_score") or f.get("cvss") or ""
-            try:
-                cvss_values.append(float(str(raw).split()[0]))
-            except (ValueError, IndexError):
-                pass
-        max_cvss = max(cvss_values) if cvss_values else ""
-
-        detail = ("Versi %s memiliki %d kerentanan yang tergabung dari %d plugin "
-                  "pada produk %s (rincian: %s). Versi minimum yang direkomendasikan: %s."
-                  % (installed, len(items), len(items), product,
-                     ", ".join("%s %d" % (k, sev_counts[k]) for k in
-                               ("Critical", "High", "Medium", "Low") if sev_counts.get(k)),
-                     fixed or "tidak tercantum pada data scan"))
-        consolidated = dict(first)
-        consolidated.update({
-            "plugin_id": "CONSOL-%s-%s" % (re.sub(r"\W+", "-", product).upper(), installed),
-            "plugin_name": "%s versi usang (%s)" % (product, installed),
-            "severity": max_sev,
-            "cvss_v4_score": max_cvss,
-            "cvss": max_cvss,
-            "hosts": hosts,
-            "hosts_json": json.dumps(hosts),
-            "host_count": len(hosts),
-            "ports": ports,
-            "ports_json": json.dumps(ports),
-            "cve": "",
-            "description": detail,
-            "solution": "Upgrade ke versi stabil terbaru yang masih didukung vendor (minimal %s)." % (fixed or "versi terbaru"),
-            "output": "",
-            "_consolidated": True,
-            "_product": product,
-            "_installed": installed,
-            "_fixed": fixed,
-            "_cves": cves,
-            # Simpan referensi evidence asal; konsolidasi bersifat virtual/non-destruktif.
-            "_members": [dict(f) for f, _ in items],
+        group_note = (
+            "%d plugin untuk %s terdeteksi pada versi terpasang %s. "
+            "Setiap temuan dipertahankan secara individual agar Plugin ID, "
+            "severity, host, port, CVE, dan evidence masing-masing tetap terlihat. "
+            "Tindakan perbaikan dapat dikoordinasikan melalui upgrade ke versi "
+            "yang masih didukung%s." %
+            (len(items), product, installed, (" (minimal %s)" % fixed) if fixed else "")
+        )
+        group_hosts = sorted({h for f, _ in items for h in _finding_hosts(f)})
+        group_ports = sorted({p for f, _ in items for p in _ports_of(f)})
+        group_cves = [c for f, _ in items for c in _cves_of(f)]
+        plugin_ids = [str(f.get("plugin_id") or "") for f, _ in items]
+        for original, _fixed in items:
+            item = dict(original)
+            item["_consolidation_group"] = group_id
+            item["_consolidation_group_size"] = len(items)
+            item["_consolidation_group_note"] = group_note
+            item["_consolidation_product"] = product
+            item["_consolidation_installed"] = installed
+            item["_consolidation_fixed"] = _fixed or fixed
+            item["_consolidation_warning"] = (
+                "Dipertahankan per-plugin; hanya rekomendasi perbaikan yang dikelompokkan."
+            )
+            merged.append(item)
+        cve_appendix.append({
+            "product": product,
+            "installed": installed,
+            "fixed": fixed,
+            "plugin_ids": plugin_ids,
+            "cves": group_cves,
+            "hosts": group_hosts,
+            "ports": group_ports,
+            "preserved_individually": True,
         })
-        if product == "OpenSSL":
-            consolidated["category"] = "infra"
-        merged.append(consolidated)
-        cve_appendix.append({"product": product, "installed": installed, "fixed": fixed,
-                             "cves": cves, "hosts": hosts})
+        continue
 
     # Non-versi: hapus hanya duplikat persis (plugin_id + host + port)
     seen = set()
@@ -296,11 +326,19 @@ def consolidate_findings(findings: list[dict]):
     result.sort(key=lambda f: (-int(f.get("severity") or 0),
                                -int(f.get("host_count") or 0),
                                str(f.get("plugin_name") or "")))
+    preserved = sum(len(items) for items in groups.values())
     stats = {
         "raw": len(findings),
         "after": len(result),
         "groups": len(groups),
-        "plugins_merged": sum(len(v) for v in groups.values()),
+        # Backward compatibility: tidak ada lagi plugin software yang
+        # diganti oleh synthetic CONSOL finding.
+        "plugins_merged": 0,
+        "plugins_preserved_individually": preserved,
+        "apache_plugins_preserved": sum(
+            len(items) for (product, _), items in groups.items()
+            if product == "Apache HTTP Server"
+        ),
         "warnings": warnings,
         "dedup_removed": removed,
     }

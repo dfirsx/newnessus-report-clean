@@ -64,3 +64,8 @@ python -m unittest discover -s tests -v
 ```
 
 Pengujian otomatis mencakup parser, schema, token analytics, import rulebook, matching plugin, konsolidasi non-destruktif, dan format token. Uji integrasi penuh dengan Nessus API dan gateway AI membutuhkan instance serta kredensial lingkungan pengguna.
+
+
+## Preservasi temuan software (semua produk)
+
+Konsolidasi versi kini bersifat non-destruktif untuk seluruh produk software yang dikenali Rulebook. Setiap Plugin ID tetap menjadi finding individual; kelompok produk/versi hanya dipakai untuk mengaitkan rekomendasi perbaikan. Severity Nessus, host, port, CVE, dan evidence asli tidak diganti oleh synthetic finding. Lihat `ALL_SOFTWARE_FINDING_PRESERVATION_FIX.md`.
