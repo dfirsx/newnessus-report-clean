@@ -437,8 +437,7 @@ def upload():
 
 @app.route("/servers", methods=["GET", "POST"])
 def servers():
-    msg = ""
-    if request.method == "POST":
+    if request.method == "POST" and request.form.get("name"):
         name = request.form.get("name", "").strip()
         url = request.form.get("base_url", "").strip()
         ak = request.form.get("access_key", "<REDACTED>").strip()
@@ -452,7 +451,11 @@ def servers():
     with db() as c:
         rows = c.execute("SELECT id,name,base_url,created_at FROM servers ORDER BY id").fetchall()
     trs = "".join(
-        f'<tr><td>{r["id"]}</td><td>{escape(r["name"])}</td><td>{escape(r["base_url"])}</td></tr>'
+        f'<tr><td>{r["id"]}</td><td>{escape(r["name"])}</td><td>{escape(r["base_url"])}</td>'
+        f'<td><form method="post" action="/servers/delete" style="margin:0" '
+        f'onsubmit="return confirm(\'Hapus server ini?\');">'
+        f'<input type="hidden" name="sid" value="{r["id"]}">'
+        f'<button class="btn danger" type="submit">Hapus</button></form></td></tr>'
         for r in rows)
     return render(f'''{msg}<div class="card"><h2>Server Nessus</h2>
       <form method="post"><div class="grid">
@@ -461,9 +464,18 @@ def servers():
         <label>Access key<input name="access_key" required></label>
         <label>Secret key<input type="password" name="secret_key" required></label></div>
         <div style="margin-top:10px"><button class="btn primary">Tambah server</button></div></form></div>
-      <div class="card"><table><thead><tr><th>ID</th><th>Nama</th><th>URL</th></tr></thead>
-      <tbody>{trs or '<tr><td colspan="3" class="muted">Belum ada server.</td></tr>'}</tbody></table></div>
+      <div class="card"><table><thead><tr><th>ID</th><th>Nama</th><th>URL</th><th>Aksi</th></tr></thead>
+      <tbody>{trs or '<tr><td colspan="4" class="muted">Belum ada server.</td></tr>'}</tbody></table></div>
       <p><a href="/">← Home</a></p>''')
+
+
+@app.route("/servers/delete", methods=["POST"])
+def servers_delete():
+    sid = int(request.form.get("sid") or 0)
+    if sid:
+        with db() as c:
+            c.execute("DELETE FROM servers WHERE id=?", (sid,))
+    return servers('<div class="msg ok">Server dihapus.</div>')
 
 
 @app.route("/api/load", methods=["POST"])
