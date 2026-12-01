@@ -1,0 +1,23 @@
+Clean package generated: 20261201-191006
+Source: /opt/newnessus-report
+
+EXCLUDED FILES/DIRS:
+  - .env (contains live secrets)
+  - data/app.db (runtime data, password hashes, encrypted keys)
+  - app.py.bak-20261201-123955 (old backup)
+  - venv/ (dependencies)
+  - __pycache__/ (compiled bytecode)
+  - *.log (possible tokens)
+
+ENV KEYS (names only):
+  - SECRET_KEY
+  - ADMIN_USER
+  - ADMIN_PASSWORD
+  - HOST
+  - PORT
+  - SHANNON_AI_BASE_URL
+  - SHANNON_AI_MODEL
+  - SHANNON_AI_API_KEY
+
+REDACTIONS APPLIED (file, count):
+  - app.py: 5
