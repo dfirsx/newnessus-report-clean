@@ -1,0 +1,34 @@
+import unittest
+
+from lib.nessus_file import parse_nessus, NessusFileError
+
+
+class NessusParserTests(unittest.TestCase):
+    def test_extracts_plugin_evidence_and_cve(self):
+        xml = b'''<?xml version="1.0"?>
+        <NessusClientData_v2><Report name="test">
+          <ReportHost name="192.0.2.10"><HostProperties>
+            <tag name="host-ip">192.0.2.10</tag>
+          </HostProperties><ReportItem port="443" protocol="tcp" severity="3"
+            pluginID="123" pluginName="TLS Test">
+            <synopsis>Short summary</synopsis><description>Weak TLS</description>
+            <solution>Update TLS</solution><plugin_output>Proof of finding</plugin_output>
+            <cvss3_base_score>7.5</cvss3_base_score><cve>CVE-2025-0001</cve>
+          </ReportItem></ReportHost></Report></NessusClientData_v2>'''
+        finding = parse_nessus(xml)["findings"][0]
+        self.assertEqual(finding["output"], "Proof of finding")
+        self.assertEqual(finding["cve"], "CVE-2025-0001")
+        self.assertEqual(finding["host_count"], 1)
+        self.assertEqual(finding["ports"], ["443 / tcp"])
+
+    def test_rejects_non_nessus_xml(self):
+        with self.assertRaises(NessusFileError):
+            parse_nessus(b"<root />")
+
+    def test_rejects_doctype(self):
+        with self.assertRaises(NessusFileError):
+            parse_nessus(b'<!DOCTYPE foo [<!ENTITY x "bad">]><NessusClientData_v2/>')
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,7 +5,7 @@ Nessus tidak portabel (butuh service Nessus), jadi hanya XML yang diterima.
 """
 # Diekstrak dari ASRAI /tmp/ASRAI/backend.
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 class NessusFileError(ValueError):
@@ -52,7 +52,7 @@ def parse_nessus(blob: bytes) -> dict:
     policy = root.find("Policy")
     policy_name = ""
     if policy is not None:
-        policy_name = _text(policy, "policyName") or _text(policy, "policyName")
+        policy_name = _text(policy, "policyName")
 
     findings: dict[tuple, dict] = {}
     hosts = set()
@@ -131,5 +131,5 @@ def parse_nessus(blob: bytes) -> dict:
         "policy": policy_name,
         "scanned_at": date[:80],
         "findings": items,
-        "parsed_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        "parsed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
     }

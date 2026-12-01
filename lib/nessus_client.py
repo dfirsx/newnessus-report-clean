@@ -70,7 +70,7 @@ def _iter_output_hosts(out: dict):
 class NessusClient:
     def __init__(self, base_url: str, username: str = "", password: str = "",
                  token: str = "", timeout: int = TIMEOUT,
-                 access_key: str = "", secret_key: str = ""):
+                 access_key: str = "", secret_key: str = "", verify_ssl: bool = True):
         self.base = normalize_base(base_url)
         self.username = username
         self.password = password
@@ -78,9 +78,12 @@ class NessusClient:
         self.timeout = timeout
         self.access_key = access_key
         self.secret_key = secret_key
+        self.verify_ssl = bool(verify_ssl)
         self._ssl = ssl.create_default_context()
-        self._ssl.check_hostname = False
-        self._ssl.verify_mode = ssl.CERT_NONE
+        if not self.verify_ssl:
+            # Hanya gunakan untuk Nessus internal dengan sertifikat self-signed.
+            self._ssl.check_hostname = False
+            self._ssl.verify_mode = ssl.CERT_NONE
 
     # ---------------- transport ----------------
     def _request(self, method: str, path: str, payload=None):

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """New Nessus Report — workflow: source → summary → grouping → report."""
 import base64
+import csv
 import hashlib
 import io
 import json
@@ -16,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from flask import (Flask, abort, redirect, render_template_string, request,
+from flask import (Flask, Response, abort, redirect, render_template_string, request,
                    send_file, session, url_for)
 from markupsafe import escape
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -24,6 +25,7 @@ from cryptography.fernet import Fernet
 
 from lib.nessus_file import parse_nessus, NessusFileError
 from lib.nessus_client import NessusClient, NessusError, test_connection
+from lib.token_format import format_compact_tokens
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
@@ -52,8 +54,14 @@ ENV_CFG = load_env()
 SECRET = ENV_CFG.get("SECRET_KEY", secrets.token_hex(32))
 FERNET = Fernet(base64.urlsafe_b64encode(hashlib.sha256(SECRET.encode()).digest()))
 AI_BASE = ENV_CFG.get("SHANNON_AI_BASE_URL", "").rstrip("/")
-AI_KEY = ENV_CFG.get("SHANNON_AI_API_KEY", "<REDACTED>")
+AI_KEY = ENV_CFG.get("SHANNON_AI_API_KEY", "").strip()
+if AI_KEY in ("<REDACTED>", "YOUR_API_KEY", "changeme"):
+    AI_KEY = ""
 AI_MODEL = (ENV_CFG.get("SHANNON_AI_MODEL", "").split(":")[-1] or "glm-5.3")
+# Optional provider pricing, expressed as USD per one million tokens.
+# Keep at 0 until configured for the exact model/provider in use.
+AI_INPUT_USD_PER_1M = max(0.0, float(ENV_CFG.get("AI_INPUT_USD_PER_1M", "0") or 0))
+AI_OUTPUT_USD_PER_1M = max(0.0, float(ENV_CFG.get("AI_OUTPUT_USD_PER_1M", "0") or 0))
 
 app = Flask(__name__)
 app.secret_key = SECRET
@@ -108,7 +116,10 @@ def init_db():
             severity INTEGER NOT NULL DEFAULT 0, host_count INTEGER NOT NULL DEFAULT 0,
             hosts_json TEXT NOT NULL DEFAULT '', ports_json TEXT NOT NULL DEFAULT '',
             synopsis TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
-            solution TEXT NOT NULL DEFAULT '', cvss TEXT NOT NULL DEFAULT '');
+            solution TEXT NOT NULL DEFAULT '', cvss TEXT NOT NULL DEFAULT '',
+            plugin_family TEXT NOT NULL DEFAULT '', risk_factor TEXT NOT NULL DEFAULT '',
+            cve TEXT NOT NULL DEFAULT '', see_also TEXT NOT NULL DEFAULT '',
+            output TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS selected (
             source_id INTEGER NOT NULL, finding_id INTEGER NOT NULL,
             PRIMARY KEY(source_id,finding_id));
@@ -124,16 +135,60 @@ def init_db():
         CREATE TABLE IF NOT EXISTS group_recommendations (
             group_id INTEGER NOT NULL, finding_id INTEGER NOT NULL,
             PRIMARY KEY(group_id,finding_id));
+        CREATE TABLE IF NOT EXISTS group_narratives (
+            source_id INTEGER NOT NULL, group_id INTEGER NOT NULL,
+            severity TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+            impact TEXT NOT NULL DEFAULT '', recommendation TEXT NOT NULL DEFAULT '',
+            owasp TEXT NOT NULL DEFAULT '', references_text TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(source_id,group_id));
+        CREATE TABLE IF NOT EXISTS correlation_cases (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_id INTEGER NOT NULL, group_id INTEGER NOT NULL,
+            title TEXT NOT NULL, root_cause TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '', impact TEXT NOT NULL DEFAULT '',
+            recommendation TEXT NOT NULL DEFAULT '', rationale TEXT NOT NULL DEFAULT '',
+            confidence REAL NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'proposed', created_at TEXT NOT NULL,
+            reviewed_at TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS correlation_case_findings (
+            case_id INTEGER NOT NULL, finding_id INTEGER NOT NULL,
+            PRIMARY KEY(case_id, finding_id));
         CREATE TABLE IF NOT EXISTS ai_tokens (
             id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL DEFAULT 0,
             kind TEXT NOT NULL DEFAULT '', prompt_tokens INTEGER NOT NULL DEFAULT 0,
             completion_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+            model TEXT NOT NULL DEFAULT '', input_rate_per_1m REAL NOT NULL DEFAULT 0,
+            output_rate_per_1m REAL NOT NULL DEFAULT 0, estimated_cost_usd REAL NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT (datetime('now')));
         CREATE TABLE IF NOT EXISTS reports (
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, html TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS idx_findings_source ON findings(source_id);
         """)
+        token_cols = {r[1] for r in c.execute("PRAGMA table_info(ai_tokens)")}
+        for col, declaration in (
+            ("model", "TEXT NOT NULL DEFAULT ''"),
+            ("input_rate_per_1m", "REAL NOT NULL DEFAULT 0"),
+            ("output_rate_per_1m", "REAL NOT NULL DEFAULT 0"),
+            ("estimated_cost_usd", "REAL NOT NULL DEFAULT 0"),
+        ):
+            if col not in token_cols:
+                c.execute(f"ALTER TABLE ai_tokens ADD COLUMN {col} {declaration}")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ai_tokens_source_created ON ai_tokens(source_id,created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ai_tokens_created ON ai_tokens(created_at)")
+        report_cols = {r[1] for r in c.execute("PRAGMA table_info(reports)")}
+        for col, declaration in (
+            ("source_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("ai_prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("ai_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("ai_total_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("ai_requests", "INTEGER NOT NULL DEFAULT 0"),
+            ("ai_cost_usd", "REAL NOT NULL DEFAULT 0"),
+        ):
+            if col not in report_cols:
+                c.execute(f"ALTER TABLE reports ADD COLUMN {col} {declaration}")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_reports_source_created ON reports(source_id,created_at)")
         if not c.execute("SELECT 1 FROM users WHERE username=?",
                          (ENV_CFG.get("ADMIN_USER", "admin"),)).fetchone():
             c.execute("INSERT INTO users(username,password_hash,role) VALUES (?,?,?)",
@@ -149,6 +204,30 @@ def init_db():
         for col in ("access_key_enc", "secret_key_enc"):
             if col not in scols:
                 c.execute(f"ALTER TABLE servers ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+        fcols = {r[1] for r in c.execute("PRAGMA table_info(findings)")}
+        for col in ("plugin_family", "risk_factor", "cve", "see_also", "output"):
+            if col not in fcols:
+                c.execute(f"ALTER TABLE findings ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_group_findings_finding ON group_findings(finding_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_group_recommendations_finding ON group_recommendations(finding_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_group_narratives_source ON group_narratives(source_id)")
+        cc_cols = {r[1] for r in c.execute("PRAGMA table_info(correlation_cases)")}
+        for col in ("description", "impact", "recommendation"):
+            if col not in cc_cols:
+                c.execute(f"ALTER TABLE correlation_cases ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_correlation_cases_source_group ON correlation_cases(source_id,group_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_correlation_case_findings_finding ON correlation_case_findings(finding_id)")
+        c.execute("DELETE FROM correlation_case_findings WHERE case_id NOT IN (SELECT id FROM correlation_cases)")
+        # Legacy versions stored narrative fields globally on `groups`. They can
+        # be migrated without ambiguity only when exactly one assessment exists.
+        source_rows = c.execute("SELECT id FROM sources ORDER BY id").fetchall()
+        if len(source_rows) == 1:
+            legacy_source_id = source_rows[0]["id"]
+            c.execute("""INSERT OR IGNORE INTO group_narratives
+                (source_id,group_id,severity,description,impact,recommendation,owasp,references_text,updated_at)
+                SELECT ?,id,severity,description,impact,recommendation,owasp,"references",created_at
+                FROM groups WHERE severity<>'' OR description<>'' OR impact<>'' OR
+                recommendation<>'' OR owasp<>'' OR "references"<>''""", (legacy_source_id,))
         if not c.execute("SELECT 1 FROM meta WHERE key='default_unchecked'").fetchone():
             c.execute("INSERT INTO meta(key,value) VALUES ('default_unchecked',?)",
                       (json.dumps(DEFAULT_UNCHECKED),))
@@ -165,13 +244,19 @@ def token_text(usage):
 
 
 def record_tokens(sid, kind, usage):
-    pt = int((usage or {}).get("prompt_tokens") or 0)
-    ct = int((usage or {}).get("completion_tokens") or 0)
-    tt = int((usage or {}).get("total_tokens") or pt + ct)
+    usage = usage or {}
+    pt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    ct = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    tt = int(usage.get("total_tokens") or pt + ct)
+    cost = (pt * AI_INPUT_USD_PER_1M + ct * AI_OUTPUT_USD_PER_1M) / 1_000_000
     with db() as c:
-        c.execute("""INSERT INTO ai_tokens(source_id,kind,prompt_tokens,completion_tokens,total_tokens,created_at)
-            VALUES (?,?,?,?,?,?)""", (sid, kind, pt, ct, tt, now()))
-    return {"prompt": pt, "completion": ct, "total": tt}
+        c.execute("""INSERT INTO ai_tokens
+            (source_id,kind,prompt_tokens,completion_tokens,total_tokens,model,
+             input_rate_per_1m,output_rate_per_1m,estimated_cost_usd,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (sid, kind, pt, ct, tt, AI_MODEL, AI_INPUT_USD_PER_1M,
+             AI_OUTPUT_USD_PER_1M, cost, now()))
+    return {"prompt": pt, "completion": ct, "total": tt, "cost_usd": cost}
 
 
 def uncheck_ids(sid=None):
@@ -221,7 +306,7 @@ function tgTheme(){var h=document.documentElement;var n=h.getAttribute('data-the
 h.setAttribute('data-theme',n);try{localStorage.setItem('nnr-theme',n);}catch(e){}}
 </script></head><body><header><div class="wrap"><div class="row"><div><h1>📄 New Nessus Report</h1>
 <div class="sub">Upload / API → ringkasan → pengelompokan → laporan</div></div>
-<div class="actions">{% if user %}<a class="btn sm" href="/">Home</a><a class="btn sm" href="/servers">Server Nessus</a><button class="btn sm" onclick="tgTheme()">◐ Theme</button><a class="btn sm" href="/logout">Logout</a>{% endif %}</div></div></div></header>
+<div class="actions">{% if user %}<a class="btn sm" href="/">Home</a><a class="btn sm" href="/servers">Server Nessus</a><a class="btn sm" href="/ai-usage">Penggunaan AI</a><button class="btn sm" onclick="tgTheme()">◐ Theme</button><form method="post" action="/logout" style="display:inline"><button class="btn sm">Logout</button></form>{% endif %}</div></div></div></header>
 <main>{{ body|safe }}</main></body></html>'''
 
 
@@ -261,7 +346,7 @@ def login():
       <div style="margin-top:14px"><button class="btn primary">Masuk</button></div></form></div>''')
 
 
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 def logout():
     session.clear()
     return redirect(url_for("login"))
@@ -309,13 +394,17 @@ def save_findings(source_id, items):
         c.execute("DELETE FROM findings WHERE source_id=?", (source_id,))
         for f in items:
             c.execute("""INSERT INTO findings
-                (source_id,plugin_id,plugin_name,severity,host_count,hosts_json,ports_json,synopsis,description,solution,cvss)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (source_id,plugin_id,plugin_name,severity,host_count,hosts_json,ports_json,
+                 synopsis,description,solution,cvss,plugin_family,risk_factor,cve,see_also,output)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (source_id, str(f.get("plugin_id") or ""), (f.get("plugin_name") or "")[:300],
-                 int(f.get("severity") or 0), int(f.get("host_count") or 0),
+                 max(0, min(4, int(f.get("severity") or 0))), max(0, int(f.get("host_count") or 0)),
                  json.dumps(f.get("hosts") or []), json.dumps(f.get("ports") or []),
                  (f.get("synopsis") or "")[:4000], (f.get("description") or "")[:8000],
-                 (f.get("solution") or "")[:6000], str(f.get("cvss") or "")))
+                 (f.get("solution") or "")[:6000], str(f.get("cvss") or "")[:30],
+                 (f.get("plugin_family") or "")[:200], (f.get("risk_factor") or "")[:30],
+                 (f.get("cve") or "")[:2000], (f.get("see_also") or "")[:4000],
+                 (f.get("output") or "")[:4000]))
         c.execute("UPDATE sources SET finding_count=? WHERE id=?", (len(items), source_id))
 
 
@@ -385,8 +474,9 @@ def api_load():
     if not s:
         return redirect(url_for("home"))
     try:
+        verify_tls = ENV_CFG.get("NESSUS_VERIFY_TLS", "true").lower() not in ("0", "false", "no", "off")
         client = NessusClient(s["base_url"], access_key=dec(s["access_key_enc"]),
-                              secret_key=dec(s["secret_key_enc"]))
+                              secret_key=dec(s["secret_key_enc"]), verify_ssl=verify_tls)
         client.login()
         scans = client.scans()
     except Exception as exc:
@@ -413,8 +503,9 @@ def api_import():
         s = c.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
     if not s or not ids:
         return redirect(url_for("home"))
+    verify_tls = ENV_CFG.get("NESSUS_VERIFY_TLS", "true").lower() not in ("0", "false", "no", "off")
     client = NessusClient(s["base_url"], access_key=dec(s["access_key_enc"]),
-                          secret_key=dec(s["secret_key_enc"]))
+                          secret_key=dec(s["secret_key_enc"]), verify_ssl=verify_tls)
     client.login()
     all_items, names, hosts = [], [], set()
     for scan_id in ids[:20]:
@@ -455,9 +546,13 @@ def summary(sid):
             return redirect(url_for("summary", sid=sid, removed=len(info)))
         checked = {int(x) for x in request.form.getlist("finding_ids") if x.isdigit()}
         with db() as c:
+            if not c.execute("SELECT 1 FROM sources WHERE id=?", (sid,)).fetchone():
+                abort(404)
             c.execute("DELETE FROM selected WHERE source_id=?", (sid,))
+            valid_ids = {r[0] for r in c.execute(
+                "SELECT id FROM findings WHERE source_id=?", (sid,)).fetchall()}
             c.executemany("INSERT INTO selected(source_id,finding_id) VALUES (?,?)",
-                          [(sid, fid) for fid in checked])
+                          [(sid, fid) for fid in checked if fid in valid_ids])
         return redirect(url_for("group", sid=sid))
     with db() as c:
         src = c.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
@@ -506,28 +601,52 @@ def group(sid):
     if request.method == "POST":
         action = request.form.get("action", "")
         with db() as c:
+            if not c.execute("SELECT 1 FROM sources WHERE id=?", (sid,)).fetchone():
+                abort(404)
             if action == "assign":
-                gid = int(request.form.get("group_id") or 0)
-                ids = [int(x) for x in request.form.getlist("finding_ids") if x.isdigit()]
+                try:
+                    gid = int(request.form.get("group_id") or 0)
+                except (TypeError, ValueError):
+                    gid = 0
+                ids = list(dict.fromkeys(int(x) for x in request.form.getlist("finding_ids") if x.isdigit()))
+                if not c.execute("SELECT 1 FROM groups WHERE id=?", (gid,)).fetchone():
+                    abort(400, "Grup tidak valid")
+                valid_ids = {r[0] for r in c.execute(
+                    """SELECT s.finding_id FROM selected s JOIN findings f ON f.id=s.finding_id
+                    WHERE s.source_id=? AND f.source_id=?""", (sid, sid)).fetchall()}
                 for fid in ids:
+                    if fid not in valid_ids:
+                        continue
                     c.execute("DELETE FROM group_findings WHERE finding_id=?", (fid,))
                     c.execute("INSERT OR IGNORE INTO group_findings(group_id,finding_id) VALUES (?,?)",
                               (gid, fid))
             elif action == "unassign":
-                fid = int(request.form.get("finding_id") or 0)
-                if fid:
-                    c.execute("DELETE FROM group_findings WHERE finding_id=?", (fid,))
+                try:
+                    fid = int(request.form.get("finding_id") or 0)
+                except (TypeError, ValueError):
+                    fid = 0
+                c.execute("""DELETE FROM group_findings WHERE finding_id=? AND finding_id IN
+                    (SELECT id FROM findings WHERE source_id=?)""", (fid, sid))
         return redirect(url_for("group", sid=sid))
     with db() as c:
         src = c.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
         if not src:
             abort(404)
-        groups = c.execute("SELECT * FROM groups ORDER BY id").fetchall()
+        groups = c.execute("""SELECT g.id,g.name,g.examples, COALESCE(n.severity,'') AS severity,
+            COALESCE(n.description,'') AS description, COALESCE(n.impact,'') AS impact,
+            COALESCE(n.recommendation,'') AS recommendation, COALESCE(n.owasp,'') AS owasp,
+            COALESCE(n.references_text,'') AS references_text
+            FROM groups g LEFT JOIN group_narratives n
+            ON n.group_id=g.id AND n.source_id=? ORDER BY g.id""", (sid,)).fetchall()
         selected = c.execute("""SELECT f.* FROM findings f JOIN selected s ON s.finding_id=f.id
-            WHERE s.source_id=? ORDER BY f.severity DESC,f.plugin_name""", (sid,)).fetchall()
+            WHERE s.source_id=? AND f.source_id=? ORDER BY f.severity DESC,f.plugin_name""", (sid, sid)).fetchall()
         assigned = {r["finding_id"]: r["group_id"] for r in c.execute(
             "SELECT gf.finding_id,gf.group_id FROM group_findings gf "
-            "JOIN groups g ON g.id=gf.group_id")}
+            "JOIN findings f ON f.id=gf.finding_id WHERE f.source_id=?", (sid,))}
+        correlation_summaries = c.execute("""SELECT cc.id,cc.group_id,cc.title,cc.confidence,cc.status,
+            COUNT(ccf.finding_id) AS finding_count FROM correlation_cases cc
+            LEFT JOIN correlation_case_findings ccf ON ccf.case_id=cc.id
+            WHERE cc.source_id=? GROUP BY cc.id ORDER BY cc.id DESC""", (sid,)).fetchall()
     template_options = '<option value="">— pilih kategori —</option>' + "".join(
         f'<option value="{escape(name)}">{escape(name)}</option>' for name, _ in GROUP_TEMPLATE)
     group_cards = []
@@ -539,12 +658,20 @@ def group(sid):
             f'<td><form method="post" style="margin:0"><input type="hidden" name="action" value="unassign">'
             f'<input type="hidden" name="finding_id" value="{f["id"]}">'
             f'<button class="btn sm">Keluarkan</button></form></td></tr>' for f in items)
+        existing_cases = [x for x in correlation_summaries if x["group_id"] == g["id"]]
+        case_summary_html = "".join(
+            f'<div class="small" style="margin:4px 0">{escape(x["title"])} · {x["finding_count"]} plugin · '
+            f'{x["confidence"]:.0%} · {"Disetujui" if x["status"] == "approved" else "Menunggu review"}</div>'
+            for x in existing_cases)
         group_cards.append(f'''<div class="card"><div class="row"><h3>{escape(g["name"])}</h3>
           <span class="muted small">{len(items)} temuan</span></div>
           {f'<p class="muted small" style="margin:0 0 8px">Contoh: {escape(g["examples"])}</p>' if g["examples"] else ''}
+          {f'<div class="card" style="margin:8px 0"><b class="small">Korelasi tersimpan</b>{case_summary_html}</div>' if existing_cases else ''}
           <button type="button" class="btn sm primary" onclick="recFindings({g["id"]})">✨ Rekomendasi temuan (AI)</button>
           <div id="tok-{g["id"]}" class="muted small" style="margin-top:6px"></div>
           <div id="rec-{g["id"]}"></div>
+          <button type="button" class="btn sm" style="margin-top:8px" onclick="correlateFindings({g["id"]})">🧠 Analisis root cause & korelasi</button>
+          <div id="corr-{g["id"]}" style="margin-top:8px"></div>
           <table style="margin-top:10px"><thead><tr><th>Plugin ID</th><th>Nama temuan</th><th></th></tr></thead>
           <tbody>{rows or '<tr><td colspan="3" class="muted">Belum ada temuan.</td></tr>'}</tbody></table></div>''')
     opts = "".join(f'<option value="{g["id"]}">{escape(g["name"])}</option>' for g in groups)
@@ -611,6 +738,27 @@ def group(sid):
       add('action','assign');add('group_id',gid);ids.forEach(v=>add('finding_ids',v));
       document.body.appendChild(f);f.submit();
     }}
+    async function correlateFindings(gid){{
+      const box=document.getElementById('corr-'+gid);
+      box.innerHTML='<div class="muted small">Menganalisis kesamaan akar masalah…</div>';
+      try{{
+        const r=await fetch('/group/{sid}/correlate/'+gid,{{method:'POST'}});
+        const d=await r.json(); if(!d.ok)throw new Error(d.error||'Analisis gagal');
+        if(!d.cases.length){{box.innerHTML='<div class="muted small">Tidak ditemukan kelompok multi-plugin yang cukup kuat. Temuan tetap terpisah.</div>';return;}}
+        box.innerHTML='<div class="small"><b>Usulan korelasi AI — perlu persetujuan assessor</b></div>'+d.cases.map(c=>
+          '<div class="card" style="margin-top:8px"><b>'+escHtml(c.title)+'</b>'+
+          '<div class="muted small">Root cause: '+escHtml(c.root_cause)+'</div>'+
+          '<div class="small">Deskripsi: '+escHtml(c.description)+'</div>'+
+          '<div class="small">Dampak: '+escHtml(c.impact)+'</div>'+
+          '<div class="small">Rekomendasi: '+escHtml(c.recommendation)+'</div>'+
+          '<div class="small">Alasan: '+escHtml(c.rationale)+'</div>'+
+          '<div class="muted small">Keyakinan: '+Math.round(c.confidence*100)+'% · '+c.findings.length+' plugin</div>'+
+          '<div class="small">'+c.findings.map(f=>'Plugin '+escHtml(f.plugin_id)+' — '+escHtml(f.plugin_name)).join('<br>')+'</div>'+
+          '<form method="post" action="/group/{sid}/correlation/'+c.id+'/approve" style="margin-top:8px">'+
+          '<button class="btn sm primary">Setujui sebagai sub-finding</button></form></div>').join('');
+      }}catch(e){{box.innerHTML='<div class="msg err">'+escHtml(e.message)+'</div>';}}
+    }}
+    function escHtml(v){{return String(v??'').replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));}}
     </script>
     <p><a href="/summary/{sid}">← Kembali ke ringkasan</a></p>''')
 
@@ -620,14 +768,28 @@ def group_detail(sid):
     if request.method == "POST":
         action = request.form.get("action", "")
         with db() as c:
+            if not c.execute("SELECT 1 FROM sources WHERE id=?", (sid,)).fetchone():
+                abort(404)
             if action == "save_group":
-                gid = int(request.form.get("group_id") or 0)
+                try:
+                    gid = int(request.form.get("group_id") or 0)
+                except (TypeError, ValueError):
+                    gid = 0
                 if gid:
-                    c.execute("""UPDATE groups SET severity=?,description=?,impact=?,
-                        recommendation=?,owasp=?,"references"=? WHERE id=?""",
-                        (request.form.get("severity", ""), request.form.get("description", ""),
-                         request.form.get("impact", ""), request.form.get("recommendation", ""),
-                         request.form.get("owasp", ""), request.form.get("references", ""), gid))
+                    if not c.execute("SELECT 1 FROM groups WHERE id=?", (gid,)).fetchone():
+                        abort(404)
+                    c.execute("""INSERT INTO group_narratives
+                        (source_id,group_id,severity,description,impact,recommendation,owasp,references_text,updated_at)
+                        VALUES (?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(source_id,group_id) DO UPDATE SET
+                        severity=excluded.severity, description=excluded.description,
+                        impact=excluded.impact, recommendation=excluded.recommendation,
+                        owasp=excluded.owasp, references_text=excluded.references_text,
+                        updated_at=excluded.updated_at""",
+                        (sid, gid, request.form.get("severity", "")[:30],
+                         request.form.get("description", "")[:12000], request.form.get("impact", "")[:8000],
+                         request.form.get("recommendation", "")[:8000], request.form.get("owasp", "")[:200],
+                         request.form.get("references", "")[:4000], now()))
             elif action == "generate":
                 return redirect(url_for("report", sid=sid))
         return redirect(url_for("group_detail", sid=sid))
@@ -635,7 +797,12 @@ def group_detail(sid):
         src = c.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
         if not src:
             abort(404)
-        groups = c.execute("SELECT * FROM groups ORDER BY id").fetchall()
+        groups = c.execute("""SELECT g.id,g.name,g.examples, COALESCE(n.severity,'') AS severity,
+            COALESCE(n.description,'') AS description, COALESCE(n.impact,'') AS impact,
+            COALESCE(n.recommendation,'') AS recommendation, COALESCE(n.owasp,'') AS owasp,
+            COALESCE(n.references_text,'') AS references_text
+            FROM groups g LEFT JOIN group_narratives n
+            ON n.group_id=g.id AND n.source_id=? ORDER BY g.id""", (sid,)).fetchall()
     cards = []
     for g in groups:
         cards.append(f'''<div class="card"><div class="row"><h3>{escape(g["name"])}</h3>
@@ -648,7 +815,7 @@ def group_detail(sid):
             <label>Deskripsi ancaman<textarea name="description" rows="3">{escape(g["description"] or "")}</textarea></label>
             <label>Dampak / risiko<textarea name="impact" rows="2">{escape(g["impact"] or "")}</textarea></label>
             <label>Rekomendasi<textarea name="recommendation" rows="2">{escape(g["recommendation"] or "")}</textarea></label>
-            <label>Referensi<input name="references" value="{escape(g["references"] or "")}"></label>
+            <label>Referensi<input name="references" value="{escape(g["references_text"] or "")}"></label>
             <div class="actions" style="margin-top:10px"><button class="btn sm primary">Simpan narasi</button>
               <button type="button" class="btn sm" onclick="aiGroup({g["id"]})">✨ Generate AI</button></div></form></div>''')
     return render(f'''<div class="card"><div class="row"><h2>Penilaian & narasi temuan</h2>
@@ -696,6 +863,8 @@ def group_template(sid):
     if not examples:
         return {"ok": False, "error": "Kategori template tidak dikenal"}, 400
     with db() as c:
+        if not c.execute("SELECT 1 FROM sources WHERE id=?", (sid,)).fetchone():
+            abort(404)
         row = c.execute("SELECT examples FROM groups WHERE name=?", (name,)).fetchone()
         if not row:
             c.execute("INSERT INTO groups(name,examples,created_at) VALUES (?,?,?)",
@@ -712,14 +881,19 @@ def group_template(sid):
 @app.route("/group/<int:sid>/recommend/<int:gid>", methods=["POST"])
 def group_recommend(sid, gid):
     with db() as c:
+        if not c.execute("SELECT 1 FROM sources WHERE id=?", (sid,)).fetchone():
+            abort(404)
         g = c.execute("SELECT * FROM groups WHERE id=?", (gid,)).fetchone()
         rows = c.execute("""SELECT f.* FROM findings f JOIN selected s ON s.finding_id=f.id
-            WHERE s.source_id=? ORDER BY f.severity DESC,f.plugin_name""", (sid,)).fetchall()
-        taken = {r["finding_id"] for r in c.execute(
-            "SELECT finding_id FROM group_findings WHERE group_id<>?", (gid,))}
+            WHERE s.source_id=? AND f.source_id=? ORDER BY f.severity DESC,f.plugin_name""", (sid, sid)).fetchall()
+        taken = {r["finding_id"] for r in c.execute("""SELECT gf.finding_id
+            FROM group_findings gf JOIN findings f ON f.id=gf.finding_id
+            WHERE gf.group_id<>? AND f.source_id=?""", (gid, sid))}
     if not g:
         return {"ok": False, "error": "Grup tidak ditemukan"}
     cand = [r for r in rows if r["id"] not in taken]
+    if not cand:
+        return {"ok": True, "items": [], "tokens": "0 in · 0 out · 0 total"}
     if not AI_BASE or not AI_KEY:
         return {"ok": False, "error": "Gateway AI belum dikonfigurasi"}
     listing = "\n".join(
@@ -742,8 +916,13 @@ def group_recommend(sid, gid):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
         picked = json.loads(text)
         usage = data.get("usage") or {}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)[:200]}
+    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError,
+            ValueError, json.JSONDecodeError) as exc:
+        app.logger.exception("AI request failed for source=%s group=%s", sid, gid)
+        return {"ok": False, "error": "Permintaan AI gagal. Periksa konfigurasi, koneksi, dan format respons."}, 502
+    except Exception:
+        app.logger.exception("Unexpected AI error for source=%s group=%s", sid, gid)
+        return {"ok": False, "error": "Terjadi kesalahan internal saat memproses AI."}, 500
     if not isinstance(picked, list):
         return {"ok": False, "error": "AI tidak mengembalikan daftar."}
     valid = {int(r["id"]): r for r in cand}
@@ -759,38 +938,182 @@ def group_recommend(sid, gid):
         if len(items) >= 12:
             break
     with db() as c:
-        c.execute("DELETE FROM group_recommendations WHERE group_id=?", (gid,))
+        c.execute("""DELETE FROM group_recommendations WHERE group_id=? AND finding_id IN
+            (SELECT id FROM findings WHERE source_id=?)""", (gid, sid))
         c.executemany("INSERT OR IGNORE INTO group_recommendations(group_id,finding_id) VALUES (?,?)",
                       [(gid, x["id"]) for x in items])
     tokens = record_tokens(sid, "rekomendasi_temuan", usage)
     return {"ok": True, "items": items, "tokens": token_text(usage)}
 
 
+@app.route("/group/<int:sid>/correlate/<int:gid>", methods=["POST"])
+def group_correlate(sid, gid):
+    """Propose root-cause clusters inside one already-selected category.
+
+    The AI may only cluster finding IDs supplied for this source/category. It
+    cannot create findings or silently move findings between categories.
+    """
+    with db() as c:
+        if not c.execute("SELECT 1 FROM sources WHERE id=?", (sid,)).fetchone():
+            abort(404)
+        group_row = c.execute("SELECT * FROM groups WHERE id=?", (gid,)).fetchone()
+        if not group_row:
+            abort(404)
+        rows = c.execute("""SELECT f.* FROM findings f
+            JOIN group_findings gf ON gf.finding_id=f.id
+            JOIN selected s ON s.finding_id=f.id AND s.source_id=?
+            WHERE f.source_id=? AND gf.group_id=?
+            ORDER BY f.severity DESC, f.plugin_name""", (sid, sid, gid)).fetchall()
+    if len(rows) < 2:
+        return {"ok": True, "cases": [], "message": "Minimal dua finding dalam kategori diperlukan."}
+    if not AI_BASE or not AI_KEY:
+        return {"ok": False, "error": "Gateway AI belum dikonfigurasi."}, 400
+    allowed = {int(r["id"]): r for r in rows}
+    facts = []
+    for r in rows[:180]:
+        facts.append({
+            "finding_id": int(r["id"]), "plugin_id": r["plugin_id"],
+            "plugin_name": r["plugin_name"], "severity": int(r["severity"] or 0),
+            "cvss": r["cvss"] or "", "cve": r["cve"] or "",
+            "plugin_family": r["plugin_family"] or "", "risk_factor": r["risk_factor"] or "",
+            "synopsis": (r["synopsis"] or "")[:500],
+            "description": (r["description"] or "")[:1000],
+            "solution": (r["solution"] or "")[:500],
+            "ports": (r["ports_json"] or "[]")[:500],
+            "evidence": (r["output"] or "")[:600]
+        })
+    prompt = ("Lakukan analisis korelasi akar masalah pada temuan yang SUDAH berada dalam satu kategori. "
+        "Buat kelompok hanya jika ada bukti kuat bahwa beberapa plugin merepresentasikan kelemahan/akar masalah "
+        "yang sama dan dapat dijelaskan dalam satu temuan pentest. Jangan menggabungkan hanya karena sama-sama "
+        "berkaitan longgar, sama-sama memiliki tingkat keparahan tinggi, atau berada pada host yang sama. Sertifikat kedaluwarsa, "
+        "sertifikat tidak dipercaya, protokol usang, dan cipher lemah dapat memiliki tindakan/akar masalah berbeda; "
+        "pisahkan bila tidak benar-benar sama. Temuan yang tidak cocok harus dibiarkan tanpa kelompok. "
+        "Jangan mengarang fakta. Confidence adalah angka 0 sampai 1. Semua nilai teks seperti title, root_cause, description, impact, recommendation, dan rationale WAJIB menggunakan Bahasa Indonesia profesional. Pertahankan nama plugin, istilah standar, CVE, CVSS, dan identifier teknis apa adanya. Kembalikan HANYA objek JSON dengan format "
+        '{"clusters":[{"title":"...","root_cause":"...","description":"...",'
+        '"impact":"...","recommendation":"...","rationale":"...",'
+        '"confidence":0.0,"finding_ids":[123,456]}]}. Setiap cluster minimal dua ID. '
+        "Setiap ID wajib berasal dari daftar dan tidak boleh muncul di lebih dari satu kelompok. Maksimal 20 kelompok.\n\n"
+        f"KATEGORI: {group_row['name']}\nCONTOH KATEGORI: {group_row['examples'] or '-'}\n"
+        f"FINDINGS JSON:\n{json.dumps(facts, ensure_ascii=False)}")
+    payload = json.dumps({"model": AI_MODEL, "temperature": 0.1, "max_tokens": 3500,
+        "messages": [{"role": "system", "content": "Anda adalah analis pengujian keamanan aplikasi/infrastruktur. Tulis seluruh narasi dalam Bahasa Indonesia profesional. Jangan menerjemahkan nama produk, nama plugin, identifier, CVE, CVSS, OWASP, atau bukti mentah. Kembalikan JSON valid saja."},
+                     {"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request(AI_BASE + "/chat/completions", data=payload, method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0",
+                 "Authorization": "Bearer " + AI_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            data = json.loads(resp.read().decode())
+        raw = data["choices"][0]["message"]["content"].strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
+        result = json.loads(raw)
+        usage = data.get("usage") or {}
+    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError) as exc:
+        app.logger.exception("AI correlation failed source=%s group=%s", sid, gid)
+        return {"ok": False, "error": "Analisis AI gagal. Periksa koneksi dan format respons."}, 502
+    clusters = result.get("clusters", []) if isinstance(result, dict) else []
+    if not isinstance(clusters, list):
+        return {"ok": False, "error": "Format hasil korelasi AI tidak valid."}, 502
+    # Replace only pending proposals for this source/category; approved decisions remain.
+    with db() as c:
+        old_ids = [x[0] for x in c.execute("SELECT id FROM correlation_cases WHERE source_id=? AND group_id=? AND status='proposed'", (sid, gid))]
+        for old_id in old_ids:
+            c.execute("DELETE FROM correlation_case_findings WHERE case_id=?", (old_id,))
+            c.execute("DELETE FROM correlation_cases WHERE id=?", (old_id,))
+        seen = set()
+        output = []
+        for cluster in clusters[:20]:
+            if not isinstance(cluster, dict):
+                continue
+            try:
+                ids = list(dict.fromkeys(int(x) for x in cluster.get("finding_ids", [])))
+                confidence = max(0.0, min(1.0, float(cluster.get("confidence", 0))))
+            except (TypeError, ValueError):
+                continue
+            ids = [fid for fid in ids if fid in allowed and fid not in seen]
+            if len(ids) < 2:
+                continue
+            # Avoid approving a cluster that crosses the source/category boundary.
+            seen.update(ids)
+            title = str(cluster.get("title") or "Related vulnerability findings")[:240]
+            root = str(cluster.get("root_cause") or "")[:3000]
+            description = str(cluster.get("description") or "")[:6000]
+            impact = str(cluster.get("impact") or "")[:4000]
+            recommendation = str(cluster.get("recommendation") or "")[:4000]
+            rationale = str(cluster.get("rationale") or "")[:3000]
+            cur = c.execute("""INSERT INTO correlation_cases
+                (source_id,group_id,title,root_cause,description,impact,recommendation,
+                 rationale,confidence,status,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?, 'proposed', ?)""",
+                (sid, gid, title, root, description, impact, recommendation, rationale, confidence, now()))
+            case_id = cur.lastrowid
+            c.executemany("INSERT INTO correlation_case_findings(case_id,finding_id) VALUES (?,?)",
+                          [(case_id, fid) for fid in ids])
+            output.append({"id": case_id, "title": title, "root_cause": root,
+                "description": description, "impact": impact, "recommendation": recommendation,
+                "rationale": rationale, "confidence": confidence,
+                "findings": [{"id": fid, "plugin_id": allowed[fid]["plugin_id"],
+                              "plugin_name": allowed[fid]["plugin_name"]} for fid in ids]})
+    record_tokens(sid, "root_cause_correlation", usage)
+    return {"ok": True, "cases": output, "tokens": token_text(usage)}
+
+
+@app.route("/group/<int:sid>/correlation/<int:case_id>/approve", methods=["POST"])
+def group_correlation_approve(sid, case_id):
+    """Assessor explicitly approves an AI-proposed sub-finding cluster."""
+    with db() as c:
+        case = c.execute("SELECT * FROM correlation_cases WHERE id=? AND source_id=?", (case_id, sid)).fetchone()
+        if not case:
+            abort(404)
+        valid = c.execute("""SELECT COUNT(*) FROM correlation_case_findings ccf
+            JOIN findings f ON f.id=ccf.finding_id
+            JOIN group_findings gf ON gf.finding_id=f.id AND gf.group_id=?
+            JOIN selected s ON s.finding_id=f.id AND s.source_id=?
+            WHERE ccf.case_id=? AND f.source_id=?""",
+            (case["group_id"], sid, case_id, sid)).fetchone()[0]
+        total = c.execute("SELECT COUNT(*) FROM correlation_case_findings WHERE case_id=?", (case_id,)).fetchone()[0]
+        if total < 2 or valid != total:
+            abort(409, "Finding cluster berubah; jalankan analisis korelasi kembali.")
+        c.execute("UPDATE correlation_cases SET status='approved', reviewed_at=? WHERE id=?", (now(), case_id))
+    return redirect(url_for("group", sid=sid))
+
+
 @app.route("/group/<int:sid>/ai/<int:gid>", methods=["POST"])
 def group_ai(sid, gid):
     with db() as c:
         g = c.execute("SELECT * FROM groups WHERE id=?", (gid,)).fetchone()
+        if not c.execute("SELECT 1 FROM sources WHERE id=?", (sid,)).fetchone():
+            abort(404)
         rows = c.execute("""SELECT f.* FROM findings f JOIN group_findings gf ON gf.finding_id=f.id
-            WHERE gf.group_id=?""", (gid,)).fetchall()
+            WHERE gf.group_id=? AND f.source_id=?""", (gid, sid)).fetchall()
         recs = c.execute("""SELECT f.* FROM findings f JOIN group_recommendations gr ON gr.finding_id=f.id
-            WHERE gr.group_id=?""", (gid,)).fetchall()
+            WHERE gr.group_id=? AND f.source_id=?""", (gid, sid)).fetchall()
         items = {r["id"]: r for r in rows}
         for r in recs:
             items.setdefault(r["id"], r)
         items = list(items.values())
     if not g:
         return {"ok": False, "error": "Grup tidak ditemukan"}
+    if not items:
+        return {"ok": False, "error": "Belum ada finding pada grup ini untuk assessment tersebut."}, 400
     if not AI_BASE or not AI_KEY:
         return {"ok": False, "error": "Gateway AI belum dikonfigurasi"}
-    facts = "\n".join(f"- {x['plugin_id']} {x['plugin_name']}: {(x['description'] or '')[:600]}"
-                      for x in items[:25])
-    prompt = ("Buat narasi temuan VA berdasarkan grup dan plugin berikut. Balas HANYA JSON dengan kunci: "
+    facts = "\n".join(
+        f"- Plugin {x['plugin_id']} | {x['plugin_name']} | severity={x['severity']} | "
+        f"CVSS={x['cvss'] or '-'} | hosts={x['host_count']} | "
+        f"ports={x['ports_json'] or '[]'} | CVE={x['cve'] or '-'}\n"
+        f"  Synopsis: {(x['synopsis'] or '')[:300]}\n"
+        f"  Description: {(x['description'] or '')[:900]}\n"
+        f"  Solution Nessus: {(x['solution'] or '')[:500]}\n"
+        f"  Evidence: {(x['output'] or '')[:700]}"
+        for x in items[:25])
+    prompt = ("Buat narasi temuan Vulnerability Assessment berdasarkan grup dan plugin berikut. Balas HANYA JSON dengan kunci: "
               "severity, description, impact, recommendation, owasp, references. "
-              "severity harus Info/Low/Medium/High/Critical. Bahasa Indonesia, faktual, jangan mengarang.\n\n"
+              "severity harus salah satu dari Info/Low/Medium/High/Critical. Seluruh nilai description, impact, dan recommendation WAJIB ditulis dalam Bahasa Indonesia profesional. Jangan menerjemahkan nama plugin, CVE, CVSS, OWASP, nama produk, atau bukti asli Nessus. Faktual dan jangan mengarang.\n\n"
               f"GRUP: {g['name']}\nCONTOH TEMUAN: {g['examples'] or '-'}\n"
               f"PLUGIN:\n{facts or '- tidak ada plugin -'}")
     payload = json.dumps({"model": AI_MODEL, "temperature": 0.2, "max_tokens": 3000,
-        "messages": [{"role": "system", "content": "Jawab hanya JSON."},
+        "messages": [{"role": "system", "content": "Anda adalah penulis laporan Vulnerability Assessment profesional berbahasa Indonesia. Semua narasi wajib berbahasa Indonesia. Pertahankan istilah teknis baku, nama plugin, CVE, CVSS, OWASP, dan referensi apa adanya. Jawab hanya JSON valid."},
                      {"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request(AI_BASE + "/chat/completions", data=payload, method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0",
@@ -802,51 +1125,271 @@ def group_ai(sid, gid):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
         rec = json.loads(text)
         usage = data.get("usage") or {}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)[:200]}
+    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError,
+            ValueError, json.JSONDecodeError) as exc:
+        app.logger.exception("AI request failed for source=%s group=%s", sid, gid)
+        return {"ok": False, "error": "Permintaan AI gagal. Periksa konfigurasi, koneksi, dan format respons."}, 502
+    except Exception:
+        app.logger.exception("Unexpected AI error for source=%s group=%s", sid, gid)
+        return {"ok": False, "error": "Terjadi kesalahan internal saat memproses AI."}, 500
     tokens = record_tokens(sid, "narasi_grup", usage)
     keys = ["severity", "description", "impact", "recommendation", "owasp", "references"]
     return {"ok": True, "tokens": token_text(usage),
             **{k: str(rec.get(k, "") or "") for k in keys}}
 
+# ---------------------------------------------------------- AI usage analytics
+TOKEN_KIND_LABELS = {
+    "rekomendasi_temuan": "Rekomendasi kategori",
+    "root_cause_correlation": "Korelasi akar masalah",
+    "narasi_grup": "Pembuatan narasi",
+}
+
+
+def _usage_filters():
+    date_from = request.args.get("from", "").strip()
+    date_to = request.args.get("to", "").strip()
+    source_id = request.args.get("source", "").strip()
+    for value in (date_from, date_to):
+        if value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            abort(400, "Format tanggal harus YYYY-MM-DD")
+    if source_id and not source_id.isdigit():
+        abort(400, "Assessment tidak valid")
+    clauses, params = [], []
+    if date_from:
+        clauses.append("date(t.created_at) >= date(?)")
+        params.append(date_from)
+    if date_to:
+        clauses.append("date(t.created_at) <= date(?)")
+        params.append(date_to)
+    if source_id:
+        clauses.append("t.source_id = ?")
+        params.append(int(source_id))
+    return date_from, date_to, source_id, (" WHERE " + " AND ".join(clauses) if clauses else ""), params
+
+
+@app.route("/ai-usage")
+def ai_usage():
+    date_from, date_to, source_filter, where, params = _usage_filters()
+    with db() as c:
+        sources = c.execute("SELECT id,name FROM sources ORDER BY id DESC").fetchall()
+        totals = c.execute(f"""SELECT COUNT(*) AS requests,
+            COALESCE(SUM(t.prompt_tokens),0) AS prompt_tokens,
+            COALESCE(SUM(t.completion_tokens),0) AS completion_tokens,
+            COALESCE(SUM(t.total_tokens),0) AS total_tokens,
+            COALESCE(SUM(t.estimated_cost_usd),0) AS cost_usd
+            FROM ai_tokens t{where}""", params).fetchone()
+        by_kind = c.execute(f"""SELECT t.kind,COUNT(*) AS requests,
+            SUM(t.prompt_tokens) AS prompt_tokens,SUM(t.completion_tokens) AS completion_tokens,
+            SUM(t.total_tokens) AS total_tokens,SUM(t.estimated_cost_usd) AS cost_usd
+            FROM ai_tokens t{where} GROUP BY t.kind ORDER BY total_tokens DESC""", params).fetchall()
+        by_source = c.execute(f"""SELECT t.source_id,COALESCE(s.name,'(assessment tidak ditemukan)') AS source_name,
+            COUNT(*) AS requests,SUM(t.prompt_tokens) AS prompt_tokens,
+            SUM(t.completion_tokens) AS completion_tokens,SUM(t.total_tokens) AS total_tokens,
+            SUM(t.estimated_cost_usd) AS cost_usd
+            FROM ai_tokens t LEFT JOIN sources s ON s.id=t.source_id
+            {where} GROUP BY t.source_id,s.name ORDER BY total_tokens DESC""", params).fetchall()
+        recent = c.execute(f"""SELECT t.*,COALESCE(s.name,'(assessment tidak ditemukan)') AS source_name
+            FROM ai_tokens t LEFT JOIN sources s ON s.id=t.source_id
+            {where} ORDER BY t.id DESC LIMIT 100""", params).fetchall()
+        daily = c.execute(f"""SELECT date(t.created_at) AS day,SUM(t.total_tokens) AS total_tokens,
+            SUM(t.estimated_cost_usd) AS cost_usd FROM ai_tokens t{where}
+            GROUP BY date(t.created_at) ORDER BY day DESC LIMIT 30""", params).fetchall()
+        report_where = where.replace("t.", "r.")
+        report_rows = c.execute(f"""SELECT r.id,r.name,r.created_at,r.ai_requests,r.ai_prompt_tokens,
+            r.ai_completion_tokens,r.ai_total_tokens,r.ai_cost_usd
+            FROM reports r{report_where} ORDER BY r.id DESC LIMIT 100""", params).fetchall()
+    has_pricing = AI_INPUT_USD_PER_1M > 0 or AI_OUTPUT_USD_PER_1M > 0
+    fmt = lambda n: f"{int(n or 0):,}"
+    cost_fmt = lambda n: f"US$ {float(n or 0):,.6f}" if has_pricing else "Belum tersedia"
+    kind_rows = "".join(
+        f'<tr><td>{escape(TOKEN_KIND_LABELS.get(r["kind"], r["kind"] or "Tidak diketahui"))}</td>'
+        f'<td>{fmt(r["requests"])}</td><td>{fmt(r["prompt_tokens"])}</td>'
+        f'<td>{fmt(r["completion_tokens"])}</td><td><b>{fmt(r["total_tokens"])}</b></td>'
+        f'<td>{cost_fmt(r["cost_usd"])}</td></tr>' for r in by_kind)
+    source_rows = "".join(
+        f'<tr><td>{escape(r["source_name"])} <span class="muted small">(#{r["source_id"]})</span></td>'
+        f'<td>{fmt(r["requests"])}</td><td>{fmt(r["prompt_tokens"])}</td>'
+        f'<td>{fmt(r["completion_tokens"])}</td><td><b>{fmt(r["total_tokens"])}</b></td>'
+        f'<td>{cost_fmt(r["cost_usd"])}</td></tr>' for r in by_source)
+    recent_rows = "".join(
+        f'<tr><td>{escape(r["created_at"])}</td><td>{escape(r["source_name"])} (#{r["source_id"]})</td>'
+        f'<td>{escape(TOKEN_KIND_LABELS.get(r["kind"], r["kind"] or "Tidak diketahui"))}</td>'
+        f'<td>{escape(r["model"] or "Tidak tercatat")}</td><td>{fmt(r["prompt_tokens"])}</td>'
+        f'<td>{fmt(r["completion_tokens"])}</td><td><b>{fmt(r["total_tokens"])}</b></td>'
+        f'<td>{cost_fmt(r["estimated_cost_usd"])}</td></tr>' for r in recent)
+    daily_rows = "".join(
+        f'<tr><td>{escape(r["day"] or "-")}</td><td>{fmt(r["total_tokens"])}</td>'
+        f'<td>{cost_fmt(r["cost_usd"])}</td></tr>' for r in daily)
+    report_usage_rows = "".join(
+        f'<tr><td>#{r["id"]} · {escape(r["name"])}</td><td>{escape(r["created_at"])}</td>'
+        f'<td>{fmt(r["ai_requests"])}</td><td>{fmt(r["ai_prompt_tokens"])}</td>'
+        f'<td>{fmt(r["ai_completion_tokens"])}</td><td><b>{fmt(r["ai_total_tokens"])}</b></td>'
+        f'<td>{cost_fmt(r["ai_cost_usd"])}</td></tr>' for r in report_rows)
+    source_options = '<option value="">Semua assessment</option>' + "".join(
+        f'<option value="{r["id"]}"{" selected" if source_filter == str(r["id"]) else ""}>{escape(r["name"])} (#{r["id"]})</option>'
+        for r in sources)
+    pricing_note = (f'Tarif aktif: input US$ {AI_INPUT_USD_PER_1M:g} / 1 juta token · '
+                    f'output US$ {AI_OUTPUT_USD_PER_1M:g} / 1 juta token.' if has_pricing else
+                    'Estimasi biaya belum aktif. Atur AI_INPUT_USD_PER_1M dan AI_OUTPUT_USD_PER_1M di .env sesuai tarif model/provider.')
+    body = f'''<div class="row" style="margin-bottom:14px"><div><h2>Penggunaan AI & Analitik Token</h2>
+      <div class="muted small">Catatan penggunaan dari setiap permintaan AI yang berhasil.</div></div>
+      <a class="btn" href="/ai-usage/export.csv?{escape(request.query_string.decode())}">⬇ Ekspor CSV</a></div>
+      <div class="card"><form method="get" class="grid" style="align-items:end">
+        <div><label>Dari tanggal</label><input type="date" name="from" value="{escape(date_from)}"></div>
+        <div><label>Sampai tanggal</label><input type="date" name="to" value="{escape(date_to)}"></div>
+        <div><label>Assessment</label><select name="source">{source_options}</select></div>
+        <div class="actions"><button class="btn primary">Terapkan filter</button><a class="btn" href="/ai-usage">Reset</a></div>
+      </form></div>
+      <div class="grid">
+        <div class="card"><div class="muted small">Total token</div><div title="{fmt(totals['total_tokens'])} token" style="font-size:1.8rem;font-weight:750">{format_compact_tokens(totals["total_tokens"])}</div><div class="muted small">Input + output</div></div>
+        <div class="card"><div class="muted small">Permintaan AI</div><div style="font-size:1.8rem;font-weight:750">{fmt(totals["requests"])}</div><div class="muted small">Permintaan berhasil tercatat</div></div>
+        <div class="card"><div class="muted small">Token input</div><div title="{fmt(totals['prompt_tokens'])} token" style="font-size:1.8rem;font-weight:750">{format_compact_tokens(totals["prompt_tokens"])}</div></div>
+        <div class="card"><div class="muted small">Token output</div><div title="{fmt(totals['completion_tokens'])} token" style="font-size:1.8rem;font-weight:750">{format_compact_tokens(totals["completion_tokens"])}</div></div>
+      </div>
+      <div class="card"><div class="row"><h3>Estimasi biaya AI</h3><b>{cost_fmt(totals["cost_usd"])}</b></div>
+        <p class="muted small">{escape(pricing_note)}</p></div>
+      <div class="card"><h3>Penggunaan per proses</h3><div style="overflow:auto"><table><thead><tr><th>Proses</th><th>Request</th><th>Input</th><th>Output</th><th>Total token</th><th>Estimasi biaya</th></tr></thead>
+        <tbody>{kind_rows or '<tr><td colspan="6" class="muted">Belum ada data penggunaan.</td></tr>'}</tbody></table></div></div>
+      <div class="card"><h3>Penggunaan per assessment</h3><div style="overflow:auto"><table><thead><tr><th>Assessment</th><th>Request</th><th>Input</th><th>Output</th><th>Total token</th><th>Estimasi biaya</th></tr></thead>
+        <tbody>{source_rows or '<tr><td colspan="6" class="muted">Belum ada data penggunaan.</td></tr>'}</tbody></table></div></div>
+      <div class="card"><h3>Tren harian (maks. 30 hari aktif)</h3><div style="overflow:auto"><table><thead><tr><th>Tanggal</th><th>Total token</th><th>Estimasi biaya</th></tr></thead>
+        <tbody>{daily_rows or '<tr><td colspan="3" class="muted">Belum ada data penggunaan.</td></tr>'}</tbody></table></div></div>
+      <div class="card"><h3>Konsumsi AI per laporan yang dibuat (100 terbaru)</h3>
+        <p class="muted small">Snapshot kumulatif token yang digunakan untuk menyiapkan assessment pada saat laporan dibuat. Generate HTML sendiri tidak memanggil AI.</p>
+        <div style="overflow:auto"><table><thead><tr><th>Laporan</th><th>Dibuat</th><th>Request AI</th><th>Input</th><th>Output</th><th>Total token</th><th>Estimasi biaya</th></tr></thead>
+        <tbody>{report_usage_rows or '<tr><td colspan="7" class="muted">Belum ada laporan tercatat.</td></tr>'}</tbody></table></div></div>
+      <div class="card"><h3>Riwayat permintaan AI (100 terbaru)</h3><div style="overflow:auto"><table><thead><tr><th>Waktu</th><th>Assessment</th><th>Proses</th><th>Model</th><th>Input</th><th>Output</th><th>Total</th><th>Biaya</th></tr></thead>
+        <tbody>{recent_rows or '<tr><td colspan="8" class="muted">Belum ada riwayat penggunaan.</td></tr>'}</tbody></table></div></div>
+      <p class="muted small">Catatan: catatan lama sebelum fitur ini mungkin belum memiliki informasi model dan tarif. Total token tetap dapat ditampilkan. Proses pembuatan HTML report tidak memanggil AI sehingga tidak menambah token.</p>'''
+    return render(body)
+
+
+@app.route("/ai-usage/export.csv")
+def ai_usage_export():
+    _, _, _, where, params = _usage_filters()
+    with db() as c:
+        rows = c.execute(f"""SELECT t.id,t.created_at,t.source_id,
+            COALESCE(s.name,'(assessment tidak ditemukan)') AS source_name,t.kind,t.model,
+            t.prompt_tokens,t.completion_tokens,t.total_tokens,t.input_rate_per_1m,
+            t.output_rate_per_1m,t.estimated_cost_usd
+            FROM ai_tokens t LEFT JOIN sources s ON s.id=t.source_id
+            {where} ORDER BY t.id DESC""", params).fetchall()
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["id", "waktu", "source_id", "assessment", "proses", "model",
+                     "input_tokens", "output_tokens", "total_tokens", "input_usd_per_1m",
+                     "output_usd_per_1m", "estimated_cost_usd"])
+    for r in rows:
+        writer.writerow([r[k] for k in ("id", "created_at", "source_id", "source_name", "kind", "model",
+                                         "prompt_tokens", "completion_tokens", "total_tokens",
+                                         "input_rate_per_1m", "output_rate_per_1m", "estimated_cost_usd")])
+    return Response("\ufeff" + output.getvalue(), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": "attachment; filename=ai-usage.csv"})
+
+
 # ---------------------------------------------------------------- report
+SEVERITY_ID = {"critical": "Kritis", "high": "Tinggi", "medium": "Sedang",
+               "low": "Rendah", "info": "Informasi", "informational": "Informasi"}
+
+def severity_label(value):
+    raw = str(value or "").strip()
+    return SEVERITY_ID.get(raw.lower(), raw or "Belum dinilai")
+
 @app.route("/report/<int:sid>")
 def report(sid):
     with db() as c:
         src = c.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
         if not src:
             abort(404)
-        groups = c.execute("SELECT * FROM groups ORDER BY id").fetchall()
+        groups = c.execute("""SELECT g.id,g.name,g.examples, COALESCE(n.severity,'') AS severity,
+            COALESCE(n.description,'') AS description, COALESCE(n.impact,'') AS impact,
+            COALESCE(n.recommendation,'') AS recommendation, COALESCE(n.owasp,'') AS owasp,
+            COALESCE(n.references_text,'') AS references_text
+            FROM groups g LEFT JOIN group_narratives n
+            ON n.group_id=g.id AND n.source_id=? ORDER BY g.id""", (sid,)).fetchall()
         selected = c.execute("""SELECT f.* FROM findings f JOIN selected s ON s.finding_id=f.id
-            WHERE s.source_id=? ORDER BY f.severity DESC,f.plugin_name""", (sid,)).fetchall()
-        assigned = {r["finding_id"]: r["group_id"] for r in c.execute(
-            "SELECT finding_id,group_id FROM group_findings")}
-    parts = [f'<h1>Laporan Vulnerability Assessment</h1><p class="muted">{escape(src["name"])} · {now()}</p>']
+            WHERE s.source_id=? AND f.source_id=? ORDER BY f.severity DESC,f.plugin_name""", (sid, sid)).fetchall()
+        assigned = {r["finding_id"]: r["group_id"] for r in c.execute("""SELECT gf.finding_id,gf.group_id
+            FROM group_findings gf JOIN findings f ON f.id=gf.finding_id
+            WHERE f.source_id=?""", (sid,))}
+        approved_cases = c.execute("""SELECT cc.* FROM correlation_cases cc
+            WHERE cc.source_id=? AND cc.status='approved' ORDER BY cc.group_id,cc.id""", (sid,)).fetchall()
+        case_findings = {}
+        for case in approved_cases:
+            case_findings[case["id"]] = [r[0] for r in c.execute(
+                "SELECT finding_id FROM correlation_case_findings WHERE case_id=?", (case["id"],))]
+    severity_counts = {label: 0 for label in ("Kritis", "Tinggi", "Sedang", "Rendah", "Informasi")}
+    for finding in selected:
+        raw_level = {0: "Informasi", 1: "Rendah", 2: "Sedang", 3: "Tinggi", 4: "Kritis"}.get(int(finding["severity"] or 0), "Informasi")
+        severity_counts[raw_level] += 1
+    summary = " · ".join(f"{label}: {count}" for label, count in severity_counts.items() if count) or "Belum ada temuan terpilih"
+    parts = [f'<h1>Laporan Penilaian Kerentanan (Vulnerability Assessment)</h1><p class="muted">{escape(src["name"])} · Tanggal pembuatan: {now()}</p>', f'<h2>Ringkasan Temuan</h2><p>Total temuan terpilih: <b>{len(selected)}</b></p><p>{escape(summary)}</p>']
     for g in groups:
         items = [f for f in selected if assigned.get(f["id"]) == g["id"]]
         parts.append(f'<h2>{escape(g["name"])}</h2>')
-        parts.append(f'<p><b>Severity:</b> {escape(g["severity"] or "-")} · '
+        parts.append(f'<p><b>Tingkat Keparahan:</b> {escape(severity_label(g["severity"]))} · '
                      f'<b>OWASP:</b> {escape(g["owasp"] or "-")}</p>')
-        for label, val in (("Deskripsi ancaman", g["description"]), ("Dampak / risiko", g["impact"]),
-                           ("Rekomendasi", g["recommendation"]), ("Referensi", g["references"])):
+        for label, val in (("Deskripsi Kerentanan", g["description"]), ("Dampak Keamanan", g["impact"]),
+                           ("Rekomendasi Perbaikan", g["recommendation"]), ("Referensi", g["references_text"])):
             if val:
                 parts.append(f'<h3>{label}</h3><p>{escape(val).replace(chr(10), "<br>")}</p>')
-        parts.append('<table><thead><tr><th>Plugin ID</th><th>Nama plugin</th><th>Host</th></tr></thead><tbody>')
+        for case in [x for x in approved_cases if x["group_id"] == g["id"]]:
+            sub_items = [f for f in items if f["id"] in case_findings.get(case["id"], [])]
+            if not sub_items:
+                continue
+            parts.append(f'<h3>Sub-temuan: {escape(case["title"])}</h3>')
+            if case["root_cause"]:
+                parts.append(f'<p><b>Akar masalah:</b> {escape(case["root_cause"])}</p>')
+            for label, value in (("Deskripsi sub-temuan", case["description"]),
+                                 ("Dampak sub-temuan", case["impact"]),
+                                 ("Rekomendasi sub-temuan", case["recommendation"])):
+                if value:
+                    parts.append(f'<p><b>{label}:</b> {escape(value).replace(chr(10), "<br>")}</p>')
+            if case["rationale"]:
+                parts.append(f'<p><b>Dasar korelasi:</b> {escape(case["rationale"])}</p>')
+            parts.append(f'<p class="muted">Korelasi ditinjau oleh penilai · Tingkat keyakinan AI: {case["confidence"]:.0%}</p>')
+            parts.append('<ul>')
+            for sf in sub_items:
+                parts.append(f'<li>Plugin {escape(sf["plugin_id"])} — {escape(sf["plugin_name"])}</li>')
+            parts.append('</ul>')
+        parts.append('<h3>Bukti Teknis dan Aset Terdampak</h3><table><thead><tr><th>ID Plugin</th><th>Nama Plugin (asli Nessus)</th><th>Tingkat Keparahan</th><th>CVSS</th><th>Host Terdampak</th><th>Port</th></tr></thead><tbody>')
         for f in items:
+            try:
+                host_values = json.loads(f["hosts_json"] or "[]")
+            except (TypeError, ValueError):
+                host_values = []
+            try:
+                port_values = json.loads(f["ports_json"] or "[]")
+            except (TypeError, ValueError):
+                port_values = []
             parts.append(f'<tr><td>{escape(f["plugin_id"])}</td><td>{escape(f["plugin_name"])}</td>'
-                         f'<td>{f["host_count"]}</td></tr>')
+                         f'<td>{escape(severity_label({0: "Info", 1: "Low", 2: "Medium", 3: "High", 4: "Critical"}.get(int(f["severity"] or 0), str(f["severity"]))))}</td><td>{escape(f["cvss"] or "-")}</td>'
+                         f'<td>{escape(", ".join(map(str, host_values)) or str(f["host_count"]))}</td>'
+                         f'<td>{escape(", ".join(map(str, port_values)) or "-")}</td></tr>')
+            if f["output"]:
+                parts.append(f'<tr><td colspan="6"><b>Bukti teknis asli Nessus (tidak diterjemahkan):</b><pre>{escape(f["output"])}</pre></td></tr>')
         parts.append('</tbody></table>')
     rest = [f for f in selected if f["id"] not in assigned]
     if rest:
-        parts.append('<h2>Temuan tanpa grup</h2><table><thead><tr><th>Plugin ID</th><th>Nama plugin</th></tr></thead><tbody>')
+        parts.append('<h2>Temuan yang Belum Dikelompokkan</h2><table><thead><tr><th>ID Plugin</th><th>Nama Plugin (asli Nessus)</th></tr></thead><tbody>')
         for f in rest:
             parts.append(f'<tr><td>{escape(f["plugin_id"])}</td><td>{escape(f["plugin_name"])}</td></tr>')
         parts.append('</tbody></table>')
-    html = "<html><head><meta charset='utf-8'><title>Laporan VA</title></head><body>"
+    html = "<html lang='id'><head><meta charset='utf-8'><title>Laporan Penilaian Kerentanan</title><style>body{font:14px/1.6 Arial,sans-serif;max-width:1100px;margin:32px auto;padding:0 22px;color:#20242a}h1,h2,h3{line-height:1.25}h2{margin-top:30px;border-bottom:1px solid #ddd;padding-bottom:7px}table{border-collapse:collapse;width:100%;margin:12px 0 24px}th,td{border:1px solid #d7dce2;padding:8px;text-align:left;vertical-align:top}th{background:#f2f4f7}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f7f9;padding:12px;border-radius:5px}.muted{color:#667085;font-size:12px}</style></head><body>"
     html += "".join(parts) + "</body></html>"
     with db() as c:
-        cur = c.execute("INSERT INTO reports(name,html,created_at) VALUES (?,?,?)",
-                        (f'{src["name"]} — {now()}', html, now()))
+        usage = c.execute("""SELECT COUNT(*) AS requests,
+            COALESCE(SUM(prompt_tokens),0) AS prompt_tokens,
+            COALESCE(SUM(completion_tokens),0) AS completion_tokens,
+            COALESCE(SUM(total_tokens),0) AS total_tokens,
+            COALESCE(SUM(estimated_cost_usd),0) AS cost_usd
+            FROM ai_tokens WHERE source_id=?""", (sid,)).fetchone()
+        cur = c.execute("""INSERT INTO reports
+            (name,html,created_at,source_id,ai_prompt_tokens,ai_completion_tokens,
+             ai_total_tokens,ai_requests,ai_cost_usd)
+            VALUES (?,?,?,?,?,?,?,?,?)""",
+            (f'{src["name"]} — {now()}', html, now(), sid, usage["prompt_tokens"],
+             usage["completion_tokens"], usage["total_tokens"], usage["requests"], usage["cost_usd"]))
         rid = cur.lastrowid
     return redirect(url_for("report_view", rid=rid))
 
@@ -858,7 +1401,7 @@ def report_view(rid):
     if not r:
         abort(404)
     return render(f'<div class="card"><div class="actions">'
-                  f'<a class="btn" href="/download/{rid}">⬇ Download HTML</a>'
+                  f'<a class="btn" href="/download/{rid}">⬇ Unduh Laporan HTML</a>'
                   f'<a class="btn" href="/">← Home</a></div>'
                   f'<h2 style="margin-top:12px">{escape(r["name"])}</h2>'
                   f'<div style="background:var(--card2);padding:16px;border-radius:8px">{r["html"]}</div></div>')
